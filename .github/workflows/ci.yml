@@ -10,7 +10,10 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -18,5 +21,11 @@ jobs:
           node-version: 22
       - run: npm ci
       - run: npm run type-check
-      - run: npm test
+      - if: runner.os == 'Linux'
+        run: npm test
       - run: npm run build
+      # Exercise the real Windows npm.cmd launcher against the packaged adapter lockfile.
+      # The add command verifies the installed binary and returns an error on failure.
+      - name: Install the Codex adapter from the built connector
+        if: runner.os == 'Windows'
+        run: node dist/coroid-connector.mjs add codex

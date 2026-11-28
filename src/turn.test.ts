@@ -1,4 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type {
@@ -6,6 +12,7 @@ import type {
   ConnectorTurnDirective,
   ConnectorTurnEvent,
 } from './protocol/local-agents.js';
+import { parseConnectorTurnEvents } from './protocol/local-agents.js';
 import type { AgentProfile } from './agent-profiles.js';
 import { startFakeCoroid, type FakeCoroid } from './test-utils/fake-coroid.js';
 import { failureReason, runTurn } from './turn.js';
@@ -150,7 +157,11 @@ async function run(
       );
       return (
         scripted.shift() ??
-        (stopped ? { action: 'end' } : { action: 'continue' })
+        (events.some(event => event.type === 'failed')
+          ? { action: 'end', outcome: 'gave_up' }
+          : stopped
+            ? { action: 'end', outcome: 'done' }
+            : { action: 'continue' })
       );
     },
   });
@@ -158,6 +169,85 @@ async function run(
 }
 
 describe('the connector runs a turn', () => {
+  // A recovering machine may have accumulated more messages than one CoRoid
+  // report can carry. Each batch must fit the real HTTP parser and event schema.
+  // A lost-turn acknowledgement during a drain ends delivery immediately.
+  it.each([false, true])(
+    'delivers the reconnect backlog in order, stopping if the server closes it (lost=%s)',
+    async lost => {
+      const gate = join(scratch, `burst-${lost}`);
+      let unblock: () => void = () => undefined;
+      const burstEnded = new Promise<void>(resolve => {
+        unblock = resolve;
+      });
+      const delivered: ConnectorTurnEvent[] = [];
+      let closeSent = false;
+      const outcome = await runTurn({
+        turn: turn(),
+        profile: profile('report-burst', {
+          command: [
+            process.execPath,
+            STAND_IN,
+            '--mode',
+            'report-burst',
+            '--burst-after',
+            gate,
+          ],
+        }),
+        reportEveryMs: 10,
+        observer: {
+          onToolCall: tool => {
+            if (tool === 'backlog-ready') unblock();
+          },
+        },
+        report: async events => {
+          // Opening the gate after the first report starts makes the backlog deterministic.
+          if (!existsSync(gate)) {
+            writeFileSync(gate, '');
+            await burstEnded;
+          }
+          expect(closeSent).toBe(false);
+          expect(events.length).toBeLessThanOrEqual(200);
+          expect(
+            Buffer.byteLength(JSON.stringify({ events, sequence: 999 }))
+          ).toBeLessThanOrEqual(100 * 1024);
+          expect(parseConnectorTurnEvents(events)).toEqual(events);
+          delivered.push(...events);
+          if (lost && events.length) {
+            closeSent = true;
+            return { action: 'end', outcome: 'lost' };
+          }
+          return events.some(event => event.type === 'stopped')
+            ? { action: 'end', outcome: 'done' }
+            : { action: 'continue' };
+        },
+      });
+      const messages = delivered.flatMap(event =>
+        event.type === 'message' ? [event.text] : []
+      );
+      const numbered = Array.from(
+        { length: 220 },
+        (_, index) => `message ${index}`
+      );
+      if (lost) {
+        expect(outcome).toBe('lost');
+        expect(messages.length).toBeGreaterThan(0);
+        expect(messages.length).toBeLessThan(numbered.length);
+        expect(messages).toEqual(numbered.slice(0, messages.length));
+      } else {
+        expect(outcome).toBe('ended');
+        expect(messages.slice(0, numbered.length)).toEqual(numbered);
+        expect(messages.slice(numbered.length).join('')).toBe(
+          '🙂\u0003'.repeat(70_000) + 'done'
+        );
+        expect(delivered.at(-1)).toEqual({
+          type: 'stopped',
+          reason: 'end_turn',
+        });
+      }
+    }
+  );
+
   it('U1, U2, U3, U5, U10: starts the agent switched, with CoRoid’s tools only, and tells CoRoid what it says', async () => {
     const { outcome, events, pids } = await run('ready');
     expect(outcome).toBe('ended');
@@ -260,11 +350,33 @@ describe('the connector runs a turn', () => {
 
   it('U6: when CoRoid ends the turn the agent is told to stop, and stopped', async () => {
     const { outcome, pids } = await run('slow', {
-      directives: [{ action: 'continue' }, { action: 'end' }],
+      directives: [{ action: 'continue' }, { action: 'end', outcome: 'done' }],
     });
     expect(outcome).toBe('ended');
     expect(alive(pids[0])).toBe(false);
     expect(logged()).toContainEqual({ cancelled: true });
+  });
+
+  // A reconnect can receive the close in either a heartbeat or a stopped report.
+  it.each(['slow', 'ready'])(
+    'reports a lost %s turn instead of success',
+    async mode => {
+      const result = await run(mode, {
+        directives: [{ action: 'end', outcome: 'lost' }],
+      });
+      expect(result.outcome).toBe('lost');
+    }
+  );
+  it('waits for the server to settle the turn when the agent fails', async () => {
+    const result = await run('no-http', {
+      directives: [{ action: 'continue' }, { action: 'end', outcome: 'lost' }],
+    });
+    expect(result.outcome).toBe('lost');
+  });
+  it('does not claim success for a close from a legacy server', async () => {
+    expect(
+      (await run('slow', { directives: [{ action: 'end' }] })).outcome
+    ).toBe('unconfirmed');
   });
 
   it('U8: an agent that goes past the time limit is stopped, and CoRoid is told', async () => {
@@ -510,7 +622,7 @@ describe('the connector runs a turn', () => {
       report: async events => {
         reports.push(events);
         return events.some(e => e.type === 'stopped')
-          ? { action: 'end' }
+          ? { action: 'end', outcome: 'done' }
           : { action: 'continue' };
       },
     });
@@ -538,6 +650,78 @@ describe('the connector runs a turn', () => {
       type: 'failed',
       reason: 'Stand-in cannot use an MCP server over HTTP',
     });
+  });
+
+  it('stops a silent adapter during initialization, before any session or prompt', async () => {
+    const abort = new AbortController();
+    const events: ConnectorTurnEvent[] = [];
+    const result = await runTurn({
+      turn: turn({ timeLimitSeconds: 2 }),
+      profile: profile('silent'),
+      signal: abort.signal,
+      started: () => abort.abort(),
+      report: async batch => {
+        events.push(...batch);
+        return { action: 'end', outcome: 'gave_up' };
+      },
+    });
+    expect(result).toBe('failed');
+    expect(events).toContainEqual({
+      type: 'failed',
+      reason: 'The connector was stopped',
+    });
+    expect(existsSync(record)).toBe(false);
+  });
+
+  it('reports messages from the open ACP session only', async () => {
+    const result = await run('mixed-sessions');
+    expect(result.outcome).toBe('ended');
+    expect(result.events).toContainEqual({
+      type: 'message',
+      text: 'Reading the change.',
+    });
+    expect(result.events).not.toContainEqual(
+      expect.objectContaining({
+        text: expect.stringContaining('Another session'),
+      })
+    );
+  });
+
+  it('removes credentials before reporting or truncating adapter diagnostics', async () => {
+    const current = turn();
+    const stderr: string[] = [];
+    const events: ConnectorTurnEvent[] = [];
+    // Only test credentials supplied by the test's fake local tool server.
+    const command = [
+      process.execPath,
+      '-e',
+      `
+      require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+        const {id, method, params} = JSON.parse(line);
+        const send = fields => console.log(JSON.stringify({jsonrpc:'2.0', id, ...fields}));
+        if(method === 'initialize') return send({result:{agentCapabilities:{mcpCapabilities:{http:true}}}});
+        const header = params.mcpServers[0].headers[0].value;
+        const token = header.slice('Bearer '.length);
+        console.error('adapter: ' + token);
+        send({error:{code:-32001, message:'Failed with ' + header + ' and ' + token}});
+      });
+    `,
+    ];
+    await runTurn({
+      turn: current,
+      profile: profile('ready', { command }),
+      report: async batch => {
+        events.push(...batch);
+        return { action: 'end', outcome: 'gave_up' };
+      },
+      observer: { onStderr: line => stderr.push(line) },
+    });
+    expect(events).toContainEqual({
+      type: 'failed',
+      reason: expect.stringContaining('Failed with'),
+    });
+    expect(stderr.join(' ')).toContain('adapter:');
+    expect(JSON.stringify([events, stderr])).not.toContain(current.tools.token);
   });
 
   it('U20: aborting a turn via signal cancels and stops the agent promptly', async () => {

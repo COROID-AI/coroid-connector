@@ -103,6 +103,35 @@ describe('the connector signs in', () => {
     expect(coroid.tokenRequests).toHaveLength(1);
   });
 
+  it('a browser retry during approval submits a single code exchange', async () => {
+    const send = globalThis.fetch;
+    let browserRetry: string | null = null;
+    let retryStatus: number | undefined;
+    const transport = jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (input === coroid.api + '/oauth/token' && browserRetry) {
+        const retry = browserRetry;
+        browserRetry = null;
+        // The browser revisits its redirect while the original exchange is pending.
+        retryStatus = (await send(retry)).status;
+      }
+      return send(input, init);
+    });
+    try {
+      await signIn({
+        api: coroid.api, machineName: 'Laptop',
+        open: async url => {
+          await fetch(url, { redirect: 'manual' });
+          browserRetry = coroid.approve().redirect;
+          await fetch(browserRetry);
+        },
+      });
+      expect(retryStatus).toBe(409);
+      expect(coroid.tokenRequests).toHaveLength(1);
+    } finally {
+      transport.mockRestore();
+    }
+  });
+
   it('C4: only this machine can reach the address that waits for the answer', async () => {
     const others = Object.values(networkInterfaces())
       .flatMap(addresses => addresses ?? [])

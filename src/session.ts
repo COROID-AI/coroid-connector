@@ -21,6 +21,7 @@ const RENEW_BEFORE_MS = 60_000;
  */
 export class Session {
   private current: SignIn | null;
+  private pendingWrite: SignIn | null = null;
   private renewing: Promise<string> | null = null;
   private readonly now: () => number;
 
@@ -35,7 +36,8 @@ export class Session {
   /** A token CoRoid should still take. */
   async accessToken(): Promise<string> {
     if (!this.current) throw new SignedOut();
-    return this.current.accessTokenExpiresAt - this.now() > RENEW_BEFORE_MS
+    return !this.pendingWrite &&
+      this.current.accessTokenExpiresAt - this.now() > RENEW_BEFORE_MS
       ? this.current.accessToken
       : this.renew();
   }
@@ -48,7 +50,22 @@ export class Session {
     return this.renewing;
   }
 
+  private persist(next: SignIn): string {
+    // The previous refresh token is already spent even if writing its replacement fails.
+    this.pendingWrite = next;
+    this.store.write(next);
+    this.current = next;
+    this.pendingWrite = null;
+    return next.accessToken;
+  }
+
   private async renewed(): Promise<string> {
+    if (this.pendingWrite) {
+      const next = this.pendingWrite;
+      this.persist(next);
+      if (next.accessTokenExpiresAt > this.now() + RENEW_BEFORE_MS)
+        return next.accessToken;
+    }
     const spent = this.current;
     if (!spent) throw new SignedOut();
     let tokens;
@@ -70,8 +87,6 @@ export class Session {
       refreshToken: tokens.refreshToken,
       accessTokenExpiresAt: this.now() + tokens.expiresInSeconds * 1000,
     };
-    this.store.write(next);
-    this.current = next;
-    return next.accessToken;
+    return this.persist(next);
   }
 }

@@ -21,8 +21,8 @@ import { resolveBinary } from './resolve-binary.js';
 export interface AgentSwitch {
   /** Extra CLI flags appended to the profile's command for this session. */
   args?: string[];
-  /** Where the switch is the agent's environment. */
-  env?: Record<string, string>;
+  /** Child environment overrides. Node omits keys whose values are undefined. */
+  env?: Record<string, string | undefined>;
   /** Where it is a file the agent reads from the session's directory. */
   files?: Record<string, string>;
   /** Where it is metadata of the new session. */
@@ -113,6 +113,7 @@ export const AGENT_PROFILES: AgentProfile[] = [
     command: null,
     ownToolsOff: () => ({
       env: {
+        CODEX_PATH: undefined,
         CODEX_CONFIG: JSON.stringify({
           features: {
             shell_tool: false,
@@ -165,7 +166,10 @@ export const AGENT_PROFILES: AgentProfile[] = [
     // No tools of Claude Code's own, and none of the person's settings, MCP servers or connectors.
     // It waits for a call to CoRoid's tools as long as the gateway does (a build or the tests run up to 30 minutes).
     ownToolsOff: () => ({
-      env: { MCP_TOOL_TIMEOUT: String(32 * 60_000) },
+      env: {
+        CLAUDE_CODE_EXECUTABLE: undefined,
+        MCP_TOOL_TIMEOUT: String(32 * 60_000),
+      },
       sessionMeta: {
         claudeCode: {
           // persistSession false: no transcript of the turn under ~/.claude (Plan 48c).

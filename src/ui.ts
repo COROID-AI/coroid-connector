@@ -1,5 +1,15 @@
-import { appendFileSync } from 'node:fs';
+import { stripVTControlCharacters } from 'node:util';
+import { TerminalKeys } from './terminal-keys.js';
+import {
+  appendFileSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  openSync,
+} from 'node:fs';
 import { formatModelName } from './agent-models.js';
+import { TerminalScreen } from './terminal-screen.js';
 import {
   ConnectorState,
   formatDuration,
@@ -318,7 +328,11 @@ function formatLogLine(entry: LogEntry, width: number, s: Style): string {
   const time = s.dim(formatTimeOnly(entry.timestamp));
   const tag = severityTag(entry.level, s);
   const msgBudget = Math.max(8, width - 15);
-  return `${time} ${tag} ${clip(entry.message, msgBudget)}`;
+  const message = stripVTControlCharacters(entry.message).replace(
+    /\p{Cc}+/gu,
+    ' '
+  );
+  return `${time} ${tag} ${clip(message, msgBudget)}`;
 }
 
 function renderTabStrip(
@@ -386,6 +400,24 @@ function renderControlMenuModal(
   rows.push('');
   rows.push(s.dim('↑↓ Move · Enter Select · Esc Close'));
   return drawBox('Control Menu', rows, modalWidth, s, s.dim('Esc'), s.cyan);
+}
+
+// The header has five rows, the footer two, and each scrollable box has two borders.
+function scrollPageSize(
+  state: ConnectorState,
+  view: PanelView,
+  rows: number
+): number {
+  const fullPage = Math.max(14, rows) - 5 - 2 - 2;
+  if (view !== 'main') return fullPage;
+  // Overview also reserves the agent and work boxes (including their borders) and the totals line.
+  return Math.max(
+    0,
+    fullPage -
+      Math.max(1, state.agents.length) -
+      Math.max(1, state.activeTurns.size) -
+      5
+  );
 }
 
 export interface RenderOptions {
@@ -457,7 +489,8 @@ export function renderDashboard(
       `${s.boldCyan('↑ / ↓')}           Navigate Menu / Agents list, or scroll Activity Log & Stats`,
       `${s.boldCyan('Tab / Shift+Tab')} Cycle tabs (Overview · Agents · Stats · Logs · Help)`,
       `${s.boldCyan('1 – 5')}           Jump directly to any tab`,
-      `${s.boldCyan('PgUp / PgDn')}     Fast-scroll the Activity Log`,
+      `${s.boldCyan('PgUp / PgDn')}     Page through logs and stats · mouse wheel scrolls`,
+      `${s.boldCyan('Home / End')}       Oldest log / follow latest`,
       '',
       `${s.bold('Instant Shortcuts:')}`,
       `  ${s.boldCyan('c')} / ${s.boldCyan('Ctrl+R')}   Re-probe all local coding agents & push fresh capabilities`,
@@ -499,7 +532,12 @@ export function renderDashboard(
     if (state.recentTurns.length > 0) {
       rowsOut.push('', s.bold('Recent Turns:'));
       for (const recent of state.recentTurns) {
-        const badge = recent.outcome === 'ended' ? s.green('✓') : s.red('✗');
+        const badge = {
+          ended: s.green('✓'),
+          failed: s.red('✗'),
+          lost: s.red('Lost'),
+          unconfirmed: s.dim('?'),
+        }[recent.outcome];
         const when = s.dim(formatTimeOnly(new Date(recent.finishedAt)));
         const who = recent.requestedBy ? ` by ${recent.requestedBy}` : '';
         const tok = `↑${formatTokens(recent.inputTokens)} ↓${formatTokens(recent.outputTokens)}`;
@@ -511,7 +549,7 @@ export function renderDashboard(
         );
       }
     }
-    const capacity = Math.max(2, available - 2);
+    const capacity = scrollPageSize(state, options.view, rows);
     const offset = Math.min(
       Math.max(0, options.scrollOffset ?? 0),
       Math.max(0, rowsOut.length - capacity)
@@ -588,23 +626,7 @@ export function renderDashboard(
       s
     );
     middleLines.push(...listBox, ...detailBox);
-  } else if (options.view === 'logs') {
-    const logCapacity = Math.max(2, available - 2);
-    const visible = state.visibleLogs();
-    const maxOffset = Math.max(0, visible.length - logCapacity);
-    const offset = Math.min(Math.max(0, options.scrollOffset ?? 0), maxOffset);
-    const sliceEnd = visible.length - offset;
-    const sliceStart = Math.max(0, sliceEnd - logCapacity);
-    const shown = visible
-      .slice(sliceStart, sliceEnd)
-      .map(entry => formatLogLine(entry, contentWidth, s));
-    while (shown.length < logCapacity) shown.push('');
-    const right =
-      offset > 0
-        ? s.yellow(`scrolled ↑${offset} · ↑↓/PgUp/PgDn`)
-        : s.dim(`${state.logLevel} · ${visible.length} entries · v toggle`);
-    middleLines.push(...drawBox('Activity Log', shown, cols, s, right));
-  } else {
+  } else if (options.view === 'main') {
     // MAIN VIEW (Overview)
     const readyCount = state.agents.filter(
       a => a.report?.state === 'ready' && a.report.tried
@@ -661,12 +683,12 @@ export function renderDashboard(
       cols
     );
 
-    const usedAbove = agentsBox.length + workBox.length + 1;
-    const remainingForLogs = available - usedAbove;
     middleLines.push(...agentsBox, ...workBox, statsLine);
+  }
 
-    if (remainingForLogs >= 3) {
-      const logCapacity = remainingForLogs - 2;
+  if (options.view === 'logs' || options.view === 'main') {
+    const logCapacity = scrollPageSize(state, options.view, rows);
+    if (logCapacity > 0) {
       const visible = state.visibleLogs();
       const maxOffset = Math.max(0, visible.length - logCapacity);
       const offset = Math.min(
@@ -681,7 +703,7 @@ export function renderDashboard(
       while (shown.length < logCapacity) shown.push('');
       const logRight =
         offset > 0
-          ? s.yellow(`scrolled ↑${offset}`)
+          ? s.yellow(`scrolled ↑${offset} · End follows latest`)
           : s.dim(`${state.logLevel} · ${visible.length} entries`);
       middleLines.push(...drawBox('Activity Log', shown, cols, s, logRight));
     }
@@ -730,17 +752,59 @@ export class TuiNavigator {
   menuOpen = false;
   menuIndex = 0;
   selectedAgentIndex = 0;
-  scrollOffset = 0;
+  private firstLogId: number | null = null;
+  private statsOffset = 0;
 
   constructor(
     private readonly state: ConnectorState,
     private readonly callbacks: ConnectorUICallbacks,
-    private readonly onUpdate: () => void = () => undefined
+    private readonly onUpdate: () => void = () => undefined,
+    private readonly terminalRows: () => number = () =>
+      process.stdout.rows || 30
   ) {}
+
+  get scrollOffset(): number {
+    if (this.view === 'stats') return this.statsOffset;
+    if (this.firstLogId === null) return 0;
+    const entries = this.state.visibleLogs();
+    const size = scrollPageSize(this.state, this.view, this.terminalRows());
+    if (!size) return 0;
+    const max = Math.max(0, entries.length - size);
+    const anchor = this.firstLogId;
+    const first = entries.findIndex(entry => entry.id >= anchor);
+    if (first < 0 || first >= max) {
+      this.firstLogId = null;
+      return 0;
+    }
+    return max - first;
+  }
+
+  private scroll(direction: number, by: 'row' | 'page' | 'edge' = 'row'): void {
+    if (this.view !== 'main' && this.view !== 'logs' && this.view !== 'stats')
+      return;
+    const size = scrollPageSize(this.state, this.view, this.terminalRows());
+    if (!size) return;
+    const entries = this.state.visibleLogs();
+    const stats = this.view === 'stats';
+    const recent = this.state.recentTurns.length;
+    const total = stats
+      ? 4 + this.state.agents.length + (recent ? 2 + recent : 0)
+      : entries.length;
+    const max = Math.max(0, total - size);
+    const top = stats
+      ? Math.min(max, this.statsOffset)
+      : max - this.scrollOffset;
+    const distance = by === 'edge' ? total : by === 'page' ? size : 1;
+    const first = Math.max(0, Math.min(max, top + direction * distance));
+    if (stats) this.statsOffset = first;
+    else this.firstLogId = first < max ? entries[first]!.id : null;
+    this.onUpdate();
+  }
 
   setView(view: PanelView): void {
     this.view = view;
-    this.scrollOffset = 0;
+    this.firstLogId = null;
+    this.statsOffset = 0;
     this.menuOpen = false;
     this.onUpdate();
   }
@@ -765,11 +829,39 @@ export class TuiNavigator {
     ) {
       this.setView(item.command);
     }
+    if (item.command === 'clear') this.firstLogId = null;
     this.callbacks.onCommand(item.command);
     this.onUpdate();
   }
 
-  handleKey(data: string): void {
+  handleKey(input: string): void {
+    let data = input;
+    // Normal and application cursor modes, plus modified navigation keys.
+    if (input.startsWith(ESC + '[') || input.startsWith(ESC + 'O')) {
+      const sequence = input.slice(2);
+      const arrow = /^(?:1(?:;\d+)?)?([ABCDHF])$/.exec(sequence);
+      const tilde = /^(1|4|5|6|7|8)(?:;\d+)?~$/.exec(sequence);
+      const wheel = /^<(\d+);\d+;\d+M$/.exec(sequence);
+      if (arrow) data = ESC + '[' + arrow[1];
+      if (tilde) {
+        const codes: Record<string, string> = {
+          '1': 'H',
+          '4': 'F',
+          '5': '5~',
+          '6': '6~',
+          '7': 'H',
+          '8': 'F',
+        };
+        data = ESC + '[' + codes[tilde[1]!];
+      }
+      if (wheel) {
+        // xterm wheel reports may carry the Shift, Alt, or Ctrl modifier bits.
+        const button = Number(wheel[1]) & ~28;
+        if (!this.menuOpen && (button === 64 || button === 65))
+          this.scroll(button === 64 ? -3 : 3);
+        return;
+      }
+    }
     // Ctrl+C -> graceful / force shutdown
     if (data === '\x03') {
       this.callbacks.onSigInt();
@@ -874,41 +966,29 @@ export class TuiNavigator {
       return;
     }
 
-    // Up / Down arrows: select agent in Agents view, or scroll Logs / Stats
-    if (data === `${ESC}[A` || data === 'k') {
+    if (
+      data === ESC + '[A' ||
+      data === 'k' ||
+      data === ESC + '[B' ||
+      data === 'j'
+    ) {
+      const direction = data === ESC + '[A' || data === 'k' ? -1 : 1;
       if (this.view === 'agents') {
         const count = Math.max(1, this.state.agents.length);
-        this.selectedAgentIndex = (this.selectedAgentIndex - 1 + count) % count;
-      } else if (this.view === 'stats') {
-        this.scrollOffset = Math.max(0, this.scrollOffset - 1);
+        this.selectedAgentIndex =
+          (this.selectedAgentIndex + direction + count) % count;
+        this.onUpdate();
       } else {
-        this.scrollOffset += 1;
+        this.scroll(direction);
       }
-      this.onUpdate();
       return;
     }
-    if (data === `${ESC}[B` || data === 'j') {
-      if (this.view === 'agents') {
-        const count = Math.max(1, this.state.agents.length);
-        this.selectedAgentIndex = (this.selectedAgentIndex + 1) % count;
-      } else if (this.view === 'stats') {
-        this.scrollOffset += 1;
-      } else {
-        this.scrollOffset = Math.max(0, this.scrollOffset - 1);
-      }
-      this.onUpdate();
+    if (data === ESC + '[5~' || data === ESC + '[6~') {
+      this.scroll(data === ESC + '[5~' ? -1 : 1, 'page');
       return;
     }
-
-    // PageUp / PageDown: fast-scroll log
-    if (data === `${ESC}[5~`) {
-      this.scrollOffset += 5;
-      this.onUpdate();
-      return;
-    }
-    if (data === `${ESC}[6~`) {
-      this.scrollOffset = Math.max(0, this.scrollOffset - 5);
-      this.onUpdate();
+    if (data === ESC + '[H' || data === ESC + '[F') {
+      this.scroll(data === ESC + '[H' ? -1 : 1, 'edge');
       return;
     }
 
@@ -955,6 +1035,8 @@ export class ConnectorUI {
   private logFile: string | null;
   private readonly color: boolean;
   private readonly nav: TuiNavigator;
+  private readonly keys: TerminalKeys;
+  private readonly screen = new TerminalScreen();
   private statusMessage: string | null = null;
   private statusTimer: ReturnType<typeof setTimeout> | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
@@ -977,6 +1059,7 @@ export class ConnectorUI {
       Boolean(process.stdout.isTTY && process.stdin.isTTY);
     this.color = this.interactive;
     this.nav = new TuiNavigator(state, callbacks, () => this.scheduleRender());
+    this.keys = new TerminalKeys(key => this.nav.handleKey(key));
   }
 
   get isInteractive(): boolean {
@@ -987,18 +1070,24 @@ export class ConnectorUI {
     if (this.started) return;
     this.started = true;
     if (!this.interactive) return;
+    this.screen.invalidate();
 
     // Enter alternate screen, hide cursor, enable raw keyboard input.
-    process.stdout.write(`${ESC}[?1049h${ESC}[?25l`);
+    process.stdout.write(
+      `${ESC}[?1049h${ESC}[?25l${ESC}[?1000h${ESC}[?1006h${ESC}[?2004h`
+    );
     if (typeof process.stdin.setRawMode === 'function')
       process.stdin.setRawMode(true);
     process.stdin.resume();
 
     this.onDataHandler = (chunk: Buffer) =>
-      this.nav.handleKey(chunk.toString('utf8'));
+      this.keys.write(chunk.toString('latin1'));
     process.stdin.on('data', this.onDataHandler);
 
-    this.onResizeHandler = () => this.scheduleRender();
+    this.onResizeHandler = () => {
+      this.screen.invalidate();
+      this.scheduleRender();
+    };
     process.stdout.on('resize', this.onResizeHandler);
 
     this.unsubscribeState = this.state.onChange(() => this.scheduleRender());
@@ -1014,6 +1103,7 @@ export class ConnectorUI {
     if (this.statusTimer) clearTimeout(this.statusTimer);
     this.unsubscribeState?.();
     if (this.onDataHandler) process.stdin.off('data', this.onDataHandler);
+    this.keys.dispose();
     if (this.onResizeHandler)
       process.stdout.off('resize', this.onResizeHandler);
 
@@ -1021,7 +1111,9 @@ export class ConnectorUI {
       if (typeof process.stdin.setRawMode === 'function')
         process.stdin.setRawMode(false);
       process.stdin.pause();
-      process.stdout.write(`${ESC}[?25h${ESC}[?1049l`);
+      process.stdout.write(
+        `${ESC}[?2004l${ESC}[?1006l${ESC}[?1000l${ESC}[?25h${ESC}[?1049l`
+      );
       const totalTok =
         this.state.stats.inputTokens + this.state.stats.outputTokens;
       const summary =
@@ -1076,15 +1168,36 @@ export class ConnectorUI {
     if (!this.logFile) return;
     const target = this.logFile;
     try {
-      appendFileSync(
+      const fd = openSync(
         target,
-        `[${entry.timestamp.toISOString()}] [${entry.level.toUpperCase()}] ${redactLogText(entry.message)}\n`,
-        { mode: 0o600 }
+        constants.O_WRONLY |
+          constants.O_APPEND |
+          constants.O_CREAT |
+          (constants.O_NOFOLLOW ?? 0) |
+          (constants.O_NONBLOCK ?? 0),
+        0o600
       );
+      try {
+        const file = fstatSync(fd);
+        if (!file.isFile())
+          throw new Error('A session log must be a regular file.');
+        if (process.platform !== 'win32' && (file.mode & 0o777) !== 0o600)
+          fchmodSync(fd, 0o600);
+        appendFileSync(
+          fd,
+          `[${entry.timestamp.toISOString()}] [${entry.level.toUpperCase()}] ${redactLogText(entry.message)}\n`
+        );
+      } finally {
+        closeSync(fd);
+      }
     } catch (error) {
       this.logFile = null;
       const reason = error instanceof Error ? error.message : String(error);
-      this.state.log('warn', `Disabled log file ${target}: ${reason}`);
+      const warning = this.state.log(
+        'warn',
+        `Disabled log file ${target}: ${reason}`
+      );
+      if (!this.interactive) this.emitEntry(warning);
     }
   }
 
@@ -1112,7 +1225,8 @@ export class ConnectorUI {
       statusMessage: this.statusMessage,
       color: this.color,
     });
-    // Synchronized output avoids any flicker on modern terminals.
-    process.stdout.write(`${ESC}[?2026h${ESC}[H${ESC}[2J${frame}${ESC}[?2026l`);
+    const lines = frame.split('\n');
+    const update = this.screen.update(lines, cols, rows);
+    if (update) process.stdout.write(update);
   }
 }

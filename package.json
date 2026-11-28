@@ -1,6 +1,6 @@
 {
   "name": "@coroid/connector",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "The program a person runs on their own machine so that coding agents on it can work for CoRoid (Plan 47)",
   "license": "Apache-2.0",
   "author": "CoNeuroid AB",
@@ -33,11 +33,15 @@
   },
   "devDependencies": {
     "@types/jest": "30.0.0",
-    "@types/node": "20.19.27",
-    "esbuild": "0.27.2",
+    "@types/node": "20.19.43",
+    "esbuild": "0.28.2",
     "jest": "30.5.2",
     "ts-jest": "29.4.15",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "glob@>=9 <=14.0.1": "14.0.6",
+    "minimatch@>=7 <11.0.1": "11.0.9"
   },
   "publishConfig": {
     "access": "public",

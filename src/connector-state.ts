@@ -1,3 +1,4 @@
+import type { ConnectorRunResult } from './turn.js';
 import type {
   ConnectorTurnContext,
   LocalAgentId,
@@ -32,6 +33,7 @@ export type InteractiveCommand =
   | 'quit';
 
 export interface LogEntry {
+  id: number;
   timestamp: Date;
   level: LogSeverity;
   message: string;
@@ -74,7 +76,7 @@ export interface CompletedTurnRecord {
   role: string | null;
   taskTitle: string | null;
   requestedBy: string | null;
-  outcome: 'ended' | 'failed';
+  outcome: ConnectorRunResult;
   detail?: string;
   durationMs: number;
   toolCalls: number;
@@ -102,8 +104,13 @@ export interface SessionStats {
   reconnects: number;
 }
 
-const LOG_BUFFER_MAX = 500;
+const LOG_BUFFER_MAX = 5_000;
 const RECENT_TURNS_MAX = 50;
+
+function appendLog(history: LogEntry[], entry: LogEntry): void {
+  history.push(entry);
+  if (history.length > LOG_BUFFER_MAX) history.shift();
+}
 
 const pad2 = (n: number): string => String(n).padStart(2, '0');
 
@@ -198,9 +205,10 @@ export function parseInteractiveCommand(
   }
 }
 
-/** Redacts bearer tokens or secret-looking query params before writing any log line. */
-export function redactLogText(text: string): string {
-  return text
+/** Removes connector credentials before truncating, logging or reporting diagnostics. */
+export function redactLogText(text: string, turnToken?: string): string {
+  const message = turnToken ? text.replaceAll(turnToken, '[redacted]') : text;
+  return message
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]')
     .replace(/\bcmp_(?:at|rt|code)_[A-Za-z0-9._-]+/g, '[redacted-token]');
 }
@@ -226,7 +234,11 @@ export class ConnectorState {
   agents: AgentSnapshot[] = [];
   readonly activeTurns = new Map<string, ActiveTurnState>();
   readonly recentTurns: CompletedTurnRecord[] = [];
-  readonly logs: LogEntry[] = [];
+  private readonly logHistory: Record<LogLevel, LogEntry[]> = {
+    basic: [],
+    verbose: [],
+  };
+  private nextLogId = 1;
   readonly stats: SessionStats = {
     turnsCompleted: 0,
     turnsFailed: 0,
@@ -304,26 +316,26 @@ export class ConnectorState {
 
   log(level: LogSeverity, message: string, verboseOnly = false): LogEntry {
     const entry: LogEntry = {
+      id: this.nextLogId++,
       timestamp: new Date(this.now()),
       level,
       message: redactLogText(message),
       verboseOnly,
     };
-    this.logs.push(entry);
-    if (this.logs.length > LOG_BUFFER_MAX) this.logs.shift();
+    appendLog(this.logHistory.verbose, entry);
+    if (!verboseOnly) appendLog(this.logHistory.basic, entry);
     this.emit();
     return entry;
   }
 
   clearLogs(): void {
-    this.logs.length = 0;
+    this.logHistory.basic.length = 0;
+    this.logHistory.verbose.length = 0;
     this.emit();
   }
 
-  visibleLogs(): LogEntry[] {
-    return this.logLevel === 'verbose'
-      ? this.logs
-      : this.logs.filter(entry => !entry.verboseOnly);
+  visibleLogs(): readonly LogEntry[] {
+    return this.logHistory[this.logLevel];
   }
 
   private nextFreeSlot(): number {
@@ -414,7 +426,7 @@ export class ConnectorState {
 
   finishTurn(
     turnId: string,
-    outcome: 'ended' | 'failed',
+    outcome: ConnectorRunResult,
     detail?: string
   ): CompletedTurnRecord | null {
     const turn = this.activeTurns.get(turnId);
@@ -443,7 +455,7 @@ export class ConnectorState {
     if (outcome === 'ended') {
       this.stats.turnsCompleted += 1;
       counters.completed += 1;
-    } else {
+    } else if (outcome !== 'unconfirmed') {
       this.stats.turnsFailed += 1;
       counters.failed += 1;
     }

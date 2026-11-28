@@ -14,7 +14,8 @@ import {
  * S1 parallel turns overwrite each other's slot numbers or token totals;
  * S2 incremental usage updates double-count tokens instead of tracking per-turn
  *    deltas into cumulative totals;
- * S3 log ring buffer grows without bound in long-running sessions;
+ * S3 hidden verbose traffic evicts basic history, an overflow removes more
+ *    than the oldest entry, or clearing/filtering reuses a scroll anchor;
  * S4 interactive commands fail to recognize single-key shortcuts, slash forms,
  *    or case-insensitive commands;
  * S5 basic vs verbose log filtering hides important errors or leaks debug noise
@@ -95,7 +96,7 @@ describe('connector runtime state and telemetry', () => {
     });
   });
 
-  it('S3, S5: bounds log buffer and separates basic from verbose entries', () => {
+  it('S3, S5: each log level retains its latest 5,000 entries in arrival order', () => {
     const state = new ConnectorState({
       version: '0.7.0',
       machineName: 'MacBook',
@@ -105,16 +106,26 @@ describe('connector runtime state and telemetry', () => {
       maxConcurrency: 4,
       logLevel: 'basic',
     });
-    for (let i = 0; i < 600; i += 1) {
-      state.log('debug', `poll #${i}`, true);
-    }
-    state.log('info', 'Connected');
-    expect(state.logs.length).toBeLessThanOrEqual(500);
-    expect(state.visibleLogs().map(entry => entry.message)).toEqual([
-      'Connected',
-    ]);
+    const historyLimit = 5_000;
+    const work = Array.from({ length: historyLimit }, (_, i) =>
+      state.log('work', `Turn ${i}`)
+    );
+    const debug = Array.from({ length: historyLimit }, (_, i) =>
+      state.log('debug', `poll #${i}`, true)
+    );
+    expect(state.visibleLogs()).toEqual(work);
     state.setLogLevel('verbose');
-    expect(state.visibleLogs().length).toBeGreaterThan(100);
+    expect(state.visibleLogs()).toEqual(debug);
+    const last = state.log('info', 'Connected');
+    expect(state.visibleLogs()).toEqual([...debug.slice(1), last]);
+    state.setLogLevel('basic');
+    expect(state.visibleLogs()).toEqual([...work.slice(1), last]);
+    state.clearLogs();
+    expect(state.visibleLogs()).toEqual([]);
+    state.setLogLevel('verbose');
+    expect(state.visibleLogs()).toEqual([]);
+    const afterClear = state.log('info', 'Ready');
+    expect(afterClear.id).toBeGreaterThan(last.id);
   });
 
   it('S4: parses control commands and single-key shortcuts', () => {

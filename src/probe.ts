@@ -1,39 +1,43 @@
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { execFile } from 'node:child_process';
 import type {
   LocalAgentModels,
   LocalAgentReport,
 } from './protocol/local-agents.js';
-import { AcpFailure, startAgent } from './acp.js';
+import { AcpFailure, mentionsSignIn, requireHttpTools } from './acp.js';
 import {
   modelSetting,
   reportedModelLabels,
   reportedModels,
 } from './agent-models.js';
 import type { AgentProfile } from './agent-profiles.js';
-import { writeSwitchFiles } from './switch-files.js';
+import { startSwitchedAgent } from './switch-files.js';
+import { redactLogText } from './connector-state.js';
 
 const AUTH_REQUIRED = -32000;
 const firstLine = (message: string): string =>
-  message.split('\n')[0].trim().slice(0, 300);
+  redactLogText(message).split('\n')[0].trim().slice(0, 300);
 const text = (value: unknown): string | null =>
   typeof value === 'string' && value.length > 0 ? value : null;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null;
 
 /** Plan 48: the version an agent's own command prints (Cursor: `agent --version`), its first word. */
-function versionAsked(command: string[] | undefined): string | null {
+async function versionAsked(
+  command: string[] | undefined,
+  signal?: AbortSignal
+): Promise<string | null> {
   if (!command) return null;
   const [executable, ...args] = command;
-  const asked = spawnSync(executable, args, {
-    encoding: 'utf8',
-    timeout: 15_000,
+  return new Promise(resolve => {
+    execFile(
+      executable,
+      args,
+      { encoding: 'utf8', timeout: 15_000, killSignal: 'SIGKILL', signal },
+      (error, stdout) => {
+        resolve(error ? null : text(stdout.trim().split(/\s+/)[0] ?? ''));
+      }
+    );
   });
-  return asked.status === 0
-    ? text(asked.stdout.trim().split(/\s+/)[0] ?? '')
-    : null;
 }
 
 /**
@@ -44,7 +48,11 @@ function versionAsked(command: string[] | undefined): string | null {
  */
 export async function probeAgent(
   profile: AgentProfile,
-  options: { timeoutMs?: number; started?: (pid: number) => void } = {}
+  options: {
+    timeoutMs?: number;
+    started?: (pid: number) => void;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<LocalAgentReport> {
   // An agent whose adapter is not added is not started: nothing is downloaded to start it.
   if (!profile.command) {
@@ -65,20 +73,10 @@ export async function probeAgent(
       version: null,
       tried: false,
       state: 'not_working',
-      detail: refusal,
+      detail: firstLine(refusal),
       models: null,
     };
-  const directory = realpathSync(
-    mkdtempSync(join(tmpdir(), 'coroid-connector-'))
-  );
-  // The check gives the agent no MCP server; the switch is set as for a turn, so that nothing of the person's loads.
-  const switched = profile.ownToolsOff('coroid');
-  const command = [...profile.command, ...(switched.args ?? [])];
-  writeSwitchFiles(directory, switched.files);
-  switched.prepare?.();
-  const agent = startAgent(command, { cwd: directory, env: switched.env });
-  if (agent.pid !== null) options.started?.(agent.pid);
-
+  let agent: ReturnType<typeof startSwitchedAgent> | undefined;
   let version: string | null = null;
   let models: LocalAgentModels | null = null;
   const report = (
@@ -93,6 +91,11 @@ export async function probeAgent(
     models,
   });
   try {
+    const switched = profile.ownToolsOff('coroid');
+    agent = startSwitchedAgent(profile.command, switched, 'coroid-connector-', {
+      signal: options.signal,
+    });
+    if (agent.pid !== null) options.started?.(agent.pid);
     const hello = await agent.request(
       'initialize',
       {
@@ -106,16 +109,19 @@ export async function probeAgent(
     );
     version =
       (isRecord(hello.agentInfo) ? text(hello.agentInfo.version) : null) ??
-      versionAsked(profile.versionCommand);
+      (await versionAsked(profile.versionCommand, options.signal));
+    requireHttpTools(hello, profile);
     const session = await agent.request(
       'session/new',
       {
-        cwd: directory,
+        cwd: agent.directory,
         mcpServers: [],
         ...(switched.sessionMeta ? { _meta: switched.sessionMeta } : {}),
       },
       options.timeoutMs ?? 60_000
     );
+    if (!text(session.sessionId))
+      throw new AcpFailure(`${profile.name} opened no session`);
     const setting = modelSetting(session);
     if (setting) {
       const offered = reportedModels(setting.offered);
@@ -132,15 +138,12 @@ export async function probeAgent(
   } catch (error) {
     if (!(error instanceof AcpFailure)) throw error;
     const needsSignIn =
-      error.code === AUTH_REQUIRED ||
-      /\b(sign|log) ?in\b|authenticat/i.test(error.message);
+      error.code === AUTH_REQUIRED || mentionsSignIn(error.message);
     return report(
       needsSignIn ? 'sign_in_needed' : 'not_working',
       firstLine(error.message)
     );
   } finally {
-    await agent.stop();
-    switched.cleanup?.();
-    rmSync(directory, { recursive: true, force: true });
+    await agent?.stop();
   }
 }

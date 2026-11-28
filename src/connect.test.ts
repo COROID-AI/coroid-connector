@@ -85,22 +85,56 @@ async function run(
   return { ended, waits, said };
 }
 const worked: string[] = [];
-const aTurn = {
-  id: 'turn-7',
+const makeTurn = (id = 'turn-7') => ({
+  id,
   agent: 'codex',
   rolePrompt: 'You are the QA agent.',
   message: 'Verify the change.',
   tools: {
-    url: 'https://api.test/connector/v1/turns/turn-7/mcp',
+    url: `${coroid.api}/connector/v1/turns/${id}/mcp`,
     token: 'turn-token',
   },
   timeLimitSeconds: 600,
-};
+});
 const fixedToken = (token = 'cmp_at_fixed') => ({
   accessToken: async () => token,
   renew: async () => token,
 });
 const ok = { status: 200, body: { turn: null, pollAfterSeconds: 15 } };
+
+it('bounds a stalled report on Node 20 releases that lack AbortSignal.any', async () => {
+  const any = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
+  Object.defineProperty(AbortSignal, 'any', {
+    configurable: true,
+    value: undefined,
+  });
+  const stop = new AbortController();
+  const send = jest.spyOn(globalThis, 'fetch').mockImplementation(
+    (_url, options) =>
+      new Promise((_resolve, reject) => {
+        const signal = options?.signal;
+        signal?.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        });
+      })
+  );
+  // A stalled request must reach its own deadline before a user has to stop the connector.
+  const guard = setTimeout(() => stop.abort(new Error('manual stop')), 500);
+  try {
+    await expect(
+      reportTurn(coroid.api, fixedToken(), 't', [], {
+        retryUntil: Date.now() + 30,
+        signal: stop.signal,
+      })
+    ).resolves.toEqual({ action: 'end', outcome: 'lost' });
+    expect(stop.signal.aborted).toBe(false);
+  } finally {
+    clearTimeout(guard);
+    send.mockRestore();
+    if (any) Object.defineProperty(AbortSignal, 'any', any);
+    else Reflect.deleteProperty(AbortSignal, 'any');
+  }
+});
 
 describe('the connector stays connected', () => {
   it('L1, L4, L7: describes the machine once, then asks at CoRoid’s pace until told to stop', async () => {
@@ -233,7 +267,7 @@ describe('the connector stays connected', () => {
     worked.length = 0;
     coroid.pollAnswers.push(
       ok,
-      { status: 200, body: { turn: aTurn, pollAfterSeconds: 15 } },
+      { status: 200, body: { turn: makeTurn(), pollAfterSeconds: 15 } },
       ok,
       ok
     );
@@ -248,7 +282,7 @@ describe('the connector stays connected', () => {
       {
         status: 200,
         body: {
-          turn: { ...aTurn, agent: 'some-other-agent' },
+          turn: { ...makeTurn(), agent: 'some-other-agent' },
           pollAfterSeconds: 15,
         },
       },
@@ -293,6 +327,7 @@ describe('the connector stays connected', () => {
     coroid.turnAnswers.push({ status: 404 });
     expect(await reportTurn(coroid.api, session, 'turn-7', [])).toEqual({
       action: 'end',
+      outcome: 'lost',
     });
     coroid.turnAnswers.push({ status: 401 }, { status: 401 });
     await expect(
@@ -331,14 +366,7 @@ describe('the connector stays connected', () => {
   const turnAnswer = (id: string) => ({
     status: 200,
     body: {
-      turn: {
-        ...aTurn,
-        id,
-        tools: {
-          ...aTurn.tools,
-          url: `https://api.test/connector/v1/turns/${id}/mcp`,
-        },
-      },
+      turn: makeTurn(id),
       pollAfterSeconds: 15,
     },
   });
@@ -450,7 +478,10 @@ describe('the connector stays connected', () => {
 
   it('L15: reportTurn retries transient 5xx failures instead of dropping a long turn', async () => {
     coroid.turnAnswers.push(
-      { status: 502, body: { error: 'bad_gateway' } },
+      ...Array.from({ length: 5 }, () => ({
+        status: 502,
+        body: { error: 'bad_gateway' },
+      })),
       { status: 200, body: { action: 'continue' } }
     );
     const directive = await reportTurn(
@@ -463,7 +494,50 @@ describe('the connector stays connected', () => {
       }
     );
     expect(directive).toEqual({ action: 'continue' });
-    expect(coroid.turnReports).toHaveLength(2);
+    expect(coroid.turnReports).toHaveLength(6);
+  });
+
+  // A proxy can return a successful maintenance response while CoRoid is still
+  // unavailable. It cannot acknowledge a report or mark this machine connected.
+  it('waits for a real poll and report response after a malformed success', async () => {
+    coroid.pollAnswers.push({ status: 200, body: 'Maintenance' }, ok);
+    expect((await run(2, fixedToken())).waits).toEqual([5, 15]);
+    coroid.turnAnswers.push(
+      { status: 200, body: {} },
+      { status: 200, body: { action: 'end', outcome: 'done' } }
+    );
+    expect(
+      await reportTurn(coroid.api, fixedToken(), 't', [], {
+        retryDelayMs: 1,
+        sequence: 4,
+      })
+    ).toEqual({ action: 'end', outcome: 'done' });
+  });
+
+  // A long poll for work can return after Check Agents was requested. That
+  // response cannot acknowledge a machine description it never received.
+  it('retains a recheck requested while the previous poll is in flight', async () => {
+    const stop = new AbortController();
+    let recheck: (() => void) | undefined;
+    coroid.pollAnswers.push(ok, ok, ok);
+    coroid.onPollReceived = () => {
+      if (coroid.polls.length === 2) recheck?.();
+    };
+    await stayConnected({
+      api: coroid.api,
+      session: fixedToken(),
+      describe: async () => laptop,
+      work: async () => undefined,
+      say: () => undefined,
+      onControl: control => {
+        recheck = control.requestRecheck;
+      },
+      sleep: async () => {
+        if (coroid.polls.length >= 3) stop.abort();
+      },
+      signal: stop.signal,
+    });
+    expect(coroid.polls[2]?.body).toEqual({ description: laptop });
   });
 
   it('L16: stopping while all worker slots are full does not hang the poll loop', async () => {

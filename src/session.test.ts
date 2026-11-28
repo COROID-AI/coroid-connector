@@ -127,6 +127,20 @@ describe('the connector keeps its sign-in', () => {
     expect(await restarted.renew()).toMatch(/^cmp_at_/);
   });
 
+  it('persists a rotated credential after a write failure without spending the old refresh token again', async () => {
+    const { store, first } = await signedIn(10);
+    const session = new Session(store, { now: () => NOW });
+    jest.spyOn(store, 'write').mockImplementationOnce(() => {
+      throw new Error('disk full');
+    });
+    await expect(session.accessToken()).rejects.toThrow('disk full');
+    expect(store.read()).toEqual(first);
+    const token = await session.accessToken();
+    expect(token).toBe(store.read()?.accessToken);
+    expect(token).not.toBe(first.accessToken);
+    expect(refreshes()).toHaveLength(1);
+  });
+
   it('T3: requests that renew at the same moment share one renewal', async () => {
     const { store } = await signedIn(10);
     const session = new Session(store, { now: () => NOW });

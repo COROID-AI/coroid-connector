@@ -1,5 +1,6 @@
 import {
   CONNECTOR_POLL_SECONDS,
+  CONNECTOR_TURN_RECONNECT_MS,
   parseConnectorTurn,
   parseConnectorTurnDirective,
   type ConnectorDescription,
@@ -7,7 +8,9 @@ import {
   type ConnectorTurnDirective,
   type ConnectorTurnEvent,
 } from './protocol/local-agents.js';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { SignedOut } from './session.js';
+import { isAllowedTurnToolsUrl } from './turn.js';
 
 /** How many turns run at once on one machine by default (Phase 5e, E6): the Developer's explorers run beside it. */
 export const TURNS_AT_ONCE = 4;
@@ -17,7 +20,7 @@ const LONGEST_RETRY_SECONDS = 60;
 const NOT_SERVED_RETRY_SECONDS = 60;
 const POLL_TIMEOUT_MS = 45_000;
 const REPORT_TIMEOUT_MS = 30_000;
-const REPORT_RETRIES = 3;
+const MAX_REPORT_RETRY_DELAY_MS = 10_000;
 const SLEEP_JUMP_THRESHOLD_MS = 30_000;
 
 type Session = { accessToken(): Promise<string>; renew(): Promise<string> };
@@ -69,11 +72,39 @@ function safeParseJson(raw: string): unknown {
   }
 }
 
-function combinedSignal(parent: AbortSignal, timeoutMs: number): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return typeof AbortSignal.any === 'function'
-    ? AbortSignal.any([parent, timeout])
-    : parent;
+async function post(
+  url: string,
+  token: string,
+  body: string,
+  timeoutMs: number,
+  parent: AbortSignal | undefined,
+  readErrorBody = false
+): Promise<{ status: number; raw: string }> {
+  parent?.throwIfAborted();
+  const request = new AbortController();
+  const abort = () => request.abort(parent?.reason);
+  parent?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(() => request.abort(), timeoutMs);
+  timer.unref();
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body,
+      signal: request.signal,
+    });
+    if (response.ok || readErrorBody)
+      return { status: response.status, raw: await response.text() };
+    await response.body?.cancel();
+    return { status: response.status, raw: '' };
+  } finally {
+    clearTimeout(timer);
+    parent?.removeEventListener('abort', abort);
+  }
 }
 
 async function ask(
@@ -83,27 +114,32 @@ async function ask(
   signal: AbortSignal
 ): Promise<Answer> {
   const startedAt = Date.now();
-  const response = await fetch(`${api}/connector/v1/poll`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-    signal: combinedSignal(signal, POLL_TIMEOUT_MS),
-  });
+  const { status, raw } = await post(
+    `${api}/connector/v1/poll`,
+    token,
+    JSON.stringify(body),
+    POLL_TIMEOUT_MS,
+    signal,
+    true
+  );
   const latencyMs = Date.now() - startedAt;
   // An answer that is not JSON (a proxy's error page) is a failure like any other; its status says which.
-  const raw = await response.text();
   const said = safeParseJson(raw);
   const record = isRecord(said) ? said : {};
   const reason =
     typeof record.error_description === 'string'
       ? record.error_description
-      : `status ${response.status}`;
-  if (response.status === 200) {
+      : `status ${status}`;
+  if (status === 200) {
+    if (!Object.hasOwn(record, 'turn'))
+      return { kind: 'failed', reason: 'invalid poll response' };
     const pace = record.pollAfterSeconds;
-    const turn = record.turn == null ? null : parseConnectorTurn(record.turn);
+    const parsedTurn =
+      record.turn == null ? null : parseConnectorTurn(record.turn);
+    const turn =
+      parsedTurn && isAllowedTurnToolsUrl(parsedTurn.tools.url, api)
+        ? parsedTurn
+        : null;
     return {
       kind: 'work',
       pollAfterSeconds:
@@ -115,10 +151,9 @@ async function ask(
       latencyMs,
     };
   }
-  if (response.status === 409) return { kind: 'describe' };
-  if (response.status === 401) return { kind: 'token_refused' };
-  if (response.status === 403 || response.status === 503)
-    return { kind: 'not_served', reason };
+  if (status === 409) return { kind: 'describe' };
+  if (status === 401) return { kind: 'token_refused' };
+  if (status === 403 || status === 503) return { kind: 'not_served', reason };
   return { kind: 'failed', reason };
 }
 
@@ -155,7 +190,8 @@ export async function stayConnected(options: {
       Math.floor(options.maxConcurrency ?? TURNS_AT_ONCE)
     )
   );
-  let described = false;
+  let descriptionGeneration = 0;
+  let acceptedGeneration = -1;
   let renewalDue = false;
   let renewedWithoutSuccess = false;
   let failures = 0;
@@ -181,13 +217,19 @@ export async function stayConnected(options: {
 
   const control: ConnectionControl = {
     requestRecheck: () => {
-      described = false;
+      descriptionGeneration++;
       wake();
     },
     setPaused: next => {
       if (paused === next) return;
       paused = next;
-      setState(paused ? 'paused' : described ? 'connected' : 'connecting');
+      setState(
+        paused
+          ? 'paused'
+          : acceptedGeneration === descriptionGeneration
+            ? 'connected'
+            : 'connecting'
+      );
       wake();
     },
     isPaused: () => paused,
@@ -247,6 +289,7 @@ export async function stayConnected(options: {
       removeAbort?.();
       continue;
     }
+    const generation = descriptionGeneration;
     let answer: Answer;
     try {
       const token = renewalDue
@@ -254,7 +297,10 @@ export async function stayConnected(options: {
         : await options.session.accessToken();
       if (renewalDue) renewedWithoutSuccess = true;
       renewalDue = false;
-      const body = described ? {} : { description: await options.describe() };
+      const body =
+        acceptedGeneration === generation
+          ? {}
+          : { description: await options.describe() };
       answer = await ask(options.api, token, body, options.signal);
     } catch (error) {
       if (options.signal.aborted) break;
@@ -279,11 +325,11 @@ export async function stayConnected(options: {
       continue;
     }
     if (answer.kind === 'describe') {
-      described = false;
+      acceptedGeneration = -1;
       continue;
     }
     if (answer.kind === 'work') {
-      described = true;
+      acceptedGeneration = generation;
       renewedWithoutSuccess = false;
       failures = 0;
       setState(paused ? 'paused' : 'connected');
@@ -300,7 +346,8 @@ export async function stayConnected(options: {
         start(answer.turn);
         continue;
       }
-      await sleepInterruptible(answer.pollAfterSeconds);
+      if (generation === descriptionGeneration)
+        await sleepInterruptible(answer.pollAfterSeconds);
       continue;
     }
     if (answer.kind === 'not_served') {
@@ -322,13 +369,10 @@ export async function stayConnected(options: {
   return ended;
 }
 
-const waitMs = (ms: number): Promise<void> =>
-  new Promise(resolve => setTimeout(resolve, ms));
-
 /**
  * Tells CoRoid what happened in a turn and returns what CoRoid wants next.
  * A token CoRoid no longer takes is renewed once. Transient network or 5xx
- * blips retry briefly so a long turn is not lost to a momentary drop. A turn
+ * failures retry while the machine turn can reconnect. A turn
  * CoRoid does not know any more is over: the agent's session is to end.
  */
 export async function reportTurn(
@@ -336,55 +380,71 @@ export async function reportTurn(
   session: Session,
   turnId: string,
   events: ConnectorTurnEvent[],
-  options: { retryDelayMs?: number } = {}
+  options: {
+    retryDelayMs?: number;
+    sequence?: number;
+    retryUntil?: number;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<ConnectorTurnDirective> {
-  const retryDelay = options.retryDelayMs ?? 1_000;
-  const send = async (token: string): Promise<Response> =>
-    fetch(`${api}/connector/v1/turns/${encodeURIComponent(turnId)}/events`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ events }),
-      signal: AbortSignal.timeout(REPORT_TIMEOUT_MS),
-    });
+  const deadline = Math.min(
+    Date.now() + CONNECTOR_TURN_RECONNECT_MS,
+    options.retryUntil ?? Infinity
+  );
+  let delay = options.retryDelayMs ?? 1_000;
+  const body = JSON.stringify({ events, sequence: options.sequence });
+  const send = (token: string) => {
+    const timeout = Math.max(
+      1,
+      Math.min(REPORT_TIMEOUT_MS, deadline - Date.now())
+    );
+    return post(
+      `${api}/connector/v1/turns/${encodeURIComponent(turnId)}/events`,
+      token,
+      body,
+      timeout,
+      options.signal
+    );
+  };
 
-  let lastError: Error | null = null;
-  for (let attempt = 1; attempt <= REPORT_RETRIES; attempt += 1) {
-    let response: Response;
+  do {
+    options.signal?.throwIfAborted();
+    let status: number | undefined;
     try {
-      response = await send(await session.accessToken());
+      let response = await send(await session.accessToken());
       if (response.status === 401) response = await send(await session.renew());
+      status = response.status;
+      if (status >= 200 && status < 300) {
+        const directive = safeParseJson(response.raw);
+        if (isRecord(directive) && typeof directive.action === 'string') {
+          return parseConnectorTurnDirective(directive);
+        }
+      }
     } catch (error) {
       if (error instanceof SignedOut) throw error;
-      lastError = error instanceof Error ? error : new Error(String(error));
-      if (attempt < REPORT_RETRIES) {
-        await waitMs(retryDelay * attempt);
-        continue;
-      }
-      throw lastError;
+      options.signal?.throwIfAborted();
     }
-    if (response.status === 401) throw new SignedOut();
+    if (status === 401) throw new SignedOut();
+    if (status === 404 || status === 409 || status === 410)
+      return { action: 'end', outcome: 'lost' };
     if (
-      response.status === 404 ||
-      response.status === 409 ||
-      response.status === 410
+      status !== undefined &&
+      status >= 300 &&
+      status < 500 &&
+      status !== 408 &&
+      status !== 429
     )
-      return { action: 'end' };
-    if (response.status >= 500 && attempt < REPORT_RETRIES) {
-      lastError = new Error(
-        `CoRoid did not take the turn's report (status ${response.status})`
-      );
-      await waitMs(retryDelay * attempt);
-      continue;
-    }
-    if (!response.ok)
       throw new Error(
-        `CoRoid did not take the turn's report (status ${response.status})`
+        `CoRoid did not take the turn's report (status ${status})`
       );
-    const body = safeParseJson(await response.text());
-    return parseConnectorTurnDirective(body);
-  }
-  throw lastError ?? new Error("CoRoid did not take the turn's report");
+
+    if (events.some(event => event.type === 'failed')) break;
+    await sleep(
+      Math.min(delay, Math.max(0, deadline - Date.now())),
+      undefined,
+      { signal: options.signal }
+    );
+    delay = Math.min(delay * 2, MAX_REPORT_RETRY_DELAY_MS);
+  } while (Date.now() < deadline);
+  return { action: 'end', outcome: 'lost' };
 }

@@ -1,6 +1,14 @@
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
+import { holdLock } from './lock.js';
 import claudeLockfile from './adapters/claude/package-lock.json';
 import claudeManifest from './adapters/claude/package.json';
 import codexLockfile from './adapters/codex/package-lock.json';
@@ -25,7 +33,11 @@ interface Adapter {
   lockfile: { lockfileVersion?: number; packages: Record<string, object> };
 }
 
-const adapter = (name: string, manifest: Adapter['manifest'], lockfile: Adapter['lockfile']): Adapter => ({
+const adapter = (
+  name: string,
+  manifest: Adapter['manifest'],
+  lockfile: Adapter['lockfile']
+): Adapter => ({
   name,
   package: Object.keys(manifest.dependencies)[0] ?? '',
   manifest,
@@ -37,24 +49,42 @@ export const ADAPTERS: Record<AddableAgent, Adapter> = {
   claude: adapter('Claude', claudeManifest, claudeLockfile),
 };
 
-export const isAddableAgent = (value: string): value is AddableAgent => value === 'codex' || value === 'claude';
+export const isAddableAgent = (value: string): value is AddableAgent =>
+  value === 'codex' || value === 'claude';
 
 /** The version of an agent's adapter this release installs: the one its profile was tried on. */
-export const adapterVersion = (agent: AddableAgent): string => Object.values(ADAPTERS[agent].manifest.dependencies)[0] ?? '0';
+export const adapterVersion = (agent: AddableAgent): string =>
+  Object.values(ADAPTERS[agent].manifest.dependencies)[0] ?? '0';
 
 /** Where an agent's adapter of this release is installed, under the connector's own directory. */
 export const adapterDirectory = (home: string, agent: AddableAgent): string =>
-  join(home, '.coroid', 'connector', 'agents', `${agent}@${adapterVersion(agent)}`);
+  join(
+    home,
+    '.coroid',
+    'connector',
+    'agents',
+    `${agent}@${adapterVersion(agent)}`
+  );
 
-const same = (left: unknown, right: unknown): boolean => JSON.stringify(left) === JSON.stringify(right);
+const same = (left: unknown, right: unknown): boolean =>
+  JSON.stringify(left) === JSON.stringify(right);
 
 /**
  * The adapter's entry point when the agent was added from this release's
  * lockfile and its install finished; null otherwise.
  */
-export function installedAdapter(home: string, agent: AddableAgent): string | null {
+export function installedAdapter(
+  home: string,
+  agent: AddableAgent
+): string | null {
   const directory = adapterDirectory(home, agent);
-  const entry = join(directory, 'node_modules', ADAPTERS[agent].package, 'dist', 'index.js');
+  const entry = join(
+    directory,
+    'node_modules',
+    ADAPTERS[agent].package,
+    'dist',
+    'index.js'
+  );
   const read = (file: string): unknown => {
     try {
       return JSON.parse(readFileSync(join(directory, file), 'utf8'));
@@ -62,8 +92,11 @@ export function installedAdapter(home: string, agent: AddableAgent): string | nu
       return null;
     }
   };
-  const installed = existsSync(join(directory, 'installed')) && existsSync(entry);
-  return installed && same(read('package-lock.json'), ADAPTERS[agent].lockfile) ? entry : null;
+  const installed =
+    existsSync(join(directory, 'installed')) && existsSync(entry);
+  return installed && same(read('package-lock.json'), ADAPTERS[agent].lockfile)
+    ? entry
+    : null;
 }
 
 /**
@@ -82,32 +115,77 @@ export async function addAgent(
   chmodSync(join(options.home, '.coroid', 'connector'), 0o700);
   chmodSync(agents, 0o700);
   const directory = adapterDirectory(options.home, agent);
-  rmSync(directory, { recursive: true, force: true });
-  mkdirSync(directory, { mode: 0o700 });
-  writeFileSync(join(directory, 'package.json'), `${JSON.stringify(ADAPTERS[agent].manifest, null, 2)}\n`);
-  writeFileSync(join(directory, 'package-lock.json'), `${JSON.stringify(ADAPTERS[agent].lockfile, null, 2)}\n`);
+  const lock = holdLock(directory + '.lock');
+  if (!lock) {
+    options.say(
+      `${name} is already being added. Try again after the install finishes.`
+    );
+    return false;
+  }
+  try {
+    if (installedAdapter(options.home, agent)) {
+      options.say(`${name} is already added for this connector release.`);
+      return true;
+    }
+    rmSync(directory, { recursive: true, force: true });
+    mkdirSync(directory, { mode: 0o700 });
+    writeFileSync(
+      join(directory, 'package.json'),
+      `${JSON.stringify(ADAPTERS[agent].manifest, null, 2)}\n`
+    );
+    writeFileSync(
+      join(directory, 'package-lock.json'),
+      `${JSON.stringify(ADAPTERS[agent].lockfile, null, 2)}\n`
+    );
 
-  options.say(`Adding ${name} (${ADAPTERS[agent].package} ${adapterVersion(agent)}) from the packages this connector release locks…`);
-  const [command, ...prefix] = options.npm ?? ['npm'];
-  const code = await new Promise<number | null>(resolve => {
-    // The settings that decide what a lockfile installs are stated: a person's npm configuration must not change them.
-    const args = ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps=false', '--strict-peer-deps=false'];
-    const child = spawn(command, [...prefix, ...args], {
-      cwd: directory,
-      stdio: ['ignore', 'inherit', 'inherit'],
+    options.say(
+      `Adding ${name} (${ADAPTERS[agent].package} ${adapterVersion(agent)}) from the packages this connector release locks…`
+    );
+    // Windows ships npm as a .cmd file. Only the fixed npm invocation uses
+    // cmd.exe; an explicitly supplied command is spawned directly.
+    const [command, ...prefix] =
+      options.npm ??
+      (process.platform === 'win32'
+        ? ['cmd.exe', '/d', '/c', 'npm.cmd']
+        : ['npm']);
+    const code = await new Promise<number | null>(resolve => {
+      // The settings that decide what a lockfile installs are stated: a person's npm configuration must not change them.
+      const args = [
+        'ci',
+        '--ignore-scripts',
+        '--no-audit',
+        '--no-fund',
+        '--legacy-peer-deps=false',
+        '--strict-peer-deps=false',
+      ];
+      const child = spawn(command, [...prefix, ...args], {
+        cwd: directory,
+        stdio: ['ignore', 'inherit', 'inherit'],
+      });
+      child.on('error', () => resolve(null));
+      child.on('exit', resolve);
     });
-    child.on('error', () => resolve(null));
-    child.on('exit', resolve);
-  });
-  if (code !== 0) {
-    options.say(`${name} could not be added: npm ${code === null ? 'did not start' : `ended with ${code}`}.`);
-    return false;
+    if (code !== 0) {
+      options.say(
+        `${name} could not be added: npm ${code === null ? 'did not start' : `ended with ${code}`}.`
+      );
+      return false;
+    }
+    writeFileSync(
+      join(directory, 'installed'),
+      `${new Date().toISOString()}\n`
+    );
+    if (!installedAdapter(options.home, agent)) {
+      options.say(
+        `${name} could not be added: the installed adapter was not where it belongs.`
+      );
+      return false;
+    }
+    options.say(
+      `${name} is added. Sign in to it as you would to use it yourself, then start the connector.`
+    );
+    return true;
+  } finally {
+    lock.release();
   }
-  writeFileSync(join(directory, 'installed'), `${new Date().toISOString()}\n`);
-  if (!installedAdapter(options.home, agent)) {
-    options.say(`${name} could not be added: the installed adapter was not where it belongs.`);
-    return false;
-  }
-  options.say(`${name} is added. Sign in to it as you would to use it yourself, then start the connector.`);
-  return true;
 }

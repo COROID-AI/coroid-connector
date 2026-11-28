@@ -42,7 +42,23 @@ export interface AcpAgent {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-const STDERR_RING_LIMIT = 24;
+export const mentionsSignIn = (message: string): boolean =>
+  /\b(sign|log) ?in\b|authenticat/i.test(message);
+
+/** Probe and run must agree that this agent can use the turn's HTTP tools. */
+export function requireHttpTools(
+  hello: Record<string, unknown>,
+  profile: { name: string; assumesHttpMcp?: boolean }
+): void {
+  const capabilities = hello.agentCapabilities;
+  const mcp =
+    isRecord(capabilities) && isRecord(capabilities.mcpCapabilities)
+      ? capabilities.mcpCapabilities
+      : {};
+  if (mcp.http === true || (profile.assumesHttpMcp && mcp.http !== false))
+    return;
+  throw new AcpFailure(`${profile.name} cannot use an MCP server over HTTP`);
+}
 
 /**
  * Starts a coding agent that speaks the Agent Client Protocol over its
@@ -52,7 +68,12 @@ const STDERR_RING_LIMIT = 24;
  */
 export function startAgent(
   command: string[],
-  options: { cwd: string; env?: Record<string, string>; listener?: AcpListener }
+  options: {
+    cwd: string;
+    env?: Record<string, string | undefined>;
+    listener?: AcpListener;
+    signal?: AbortSignal;
+  }
 ): AcpAgent {
   const [executable, ...args] = command;
   const child = spawn(executable, args, {
@@ -67,24 +88,30 @@ export function startAgent(
       reject: (error: AcpFailure) => void;
     }
   >();
-  const stderrLines: string[] = [];
   let ended: AcpFailure | null = null;
+  let signInHint = false;
   let nextId = 1;
 
+  const rejectWaiting = (failure: AcpFailure): void => {
+    for (const pending of waiting.values()) pending.reject(failure);
+    waiting.clear();
+  };
+  const onAbort = () =>
+    rejectWaiting(new AcpFailure('The connector was stopped'));
+  options.signal?.addEventListener('abort', onAbort, { once: true });
   const end = (failure: AcpFailure): void => {
     ended ??= failure;
-    for (const pending of waiting.values()) pending.reject(ended);
-    waiting.clear();
+    options.signal?.removeEventListener('abort', onAbort);
+    rejectWaiting(ended);
   };
   child.once('error', error =>
     end(new AcpFailure(`${executable} could not be started: ${error.message}`))
   );
-  child.once('exit', (code, signal) => {
-    const lastErr = stderrLines[stderrLines.length - 1];
-    const hint = lastErr ? ` — ${lastErr.slice(0, 180)}` : '';
+  child.once('close', (code, signal) => {
+    // This failure may be sent to CoRoid. Raw local diagnostics belong only to stderr observers.
     end(
       new AcpFailure(
-        `The agent ended before it answered (${signal ?? `exit code ${code}`})${hint}`
+        `The agent ended before it answered (${signal ?? `exit code ${code}`})${signInHint ? '. Sign in to the agent.' : ''}`
       )
     );
   });
@@ -95,8 +122,7 @@ export function startAgent(
     createInterface({ input: child.stderr }).on('line', line => {
       const trimmed = line.trim();
       if (!trimmed) return;
-      if (stderrLines.length >= STDERR_RING_LIMIT) stderrLines.shift();
-      stderrLines.push(trimmed.slice(0, 300));
+      signInHint ||= mentionsSignIn(trimmed);
       options.listener?.stderr?.(trimmed);
     });
   }
@@ -106,12 +132,10 @@ export function startAgent(
     let message: unknown;
     try {
       message = JSON.parse(line);
-    } catch (error) {
+    } catch {
       // The protocol is one JSON message per line: an agent that sends something else is not working.
       return end(
-        new AcpFailure(
-          `The agent sent a line that is not a message (${error instanceof Error ? error.message : String(error)})`
-        )
+        new AcpFailure('The agent sent a line that is not a JSON message')
       );
     }
     if (!isRecord(message)) return;
@@ -155,6 +179,8 @@ export function startAgent(
     pid: child.pid ?? null,
     request: (method, params, timeoutMs) =>
       new Promise((resolve, reject) => {
+        if (options.signal?.aborted)
+          return reject(new AcpFailure('The connector was stopped'));
         if (ended) return reject(ended);
         const id = nextId++;
         const late = setTimeout(() => {
@@ -193,17 +219,18 @@ export function startAgent(
           child.pid === undefined
         )
           return resolve();
-        const force = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
-            child.kill('SIGKILL');
-          }
-        }, 2_000);
+        // ACP adapters dispose model sidecars when the stdio transport closes.
+        // Bound both the graceful close and the subsequent termination attempt.
+        const terminate = setTimeout(() => child.kill('SIGTERM'), 500);
+        const force = setTimeout(() => child.kill('SIGKILL'), 2_500);
+        terminate.unref();
         force.unref();
         child.once('exit', () => {
+          clearTimeout(terminate);
           clearTimeout(force);
           resolve();
         });
-        child.kill('SIGTERM');
+        child.stdin.end();
       }),
   };
 }

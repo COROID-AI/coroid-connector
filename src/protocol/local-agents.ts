@@ -15,6 +15,8 @@ export const CONNECTOR_RESOURCE_PATH = '/connector';
 export const CONNECTOR_POLL_SECONDS = 15;
 /** A connector that asked for work within this time counts as connected. */
 export const CONNECTOR_LIVENESS_SECONDS = 60;
+/** How long an already claimed machine turn can reconnect using its existing token. */
+export const CONNECTOR_TURN_RECONNECT_MS = 5 * 60_000;
 
 /**
  * The agents CoRoid has a profile for: how to start each one with only
@@ -36,10 +38,11 @@ export function parseLocalAgentId(value: unknown): LocalAgentId | null {
 
 /**
  * The roles a local agent may run, as an assignment names them (Plan 47
- * Phase 5e, E1): every role of a profile but the Decision engine, which is
- * not an agent run but a call to a decisions API whose answer carries a
- * probability for each allowed answer. Kept equal to the profile's roles
- * by a test; written out so that the connector's bundle needs nothing else.
+ * Phase 5e, E1): every role a profile assigns but the Decision engine, which
+ * is not an agent run but a call to a decisions API whose answer carries a
+ * probability for each allowed answer. Plan 53 step 2g adds the two Council
+ * roles. Kept equal to the profile's roles by a test; written out so that
+ * the connector's bundle needs nothing else.
  */
 export const LOCAL_AGENT_ROLES = [
   'ARCHITECT',
@@ -54,6 +57,10 @@ export const LOCAL_AGENT_ROLES = [
   'HOOK_EXECUTOR',
   'DEVELOPER_SUB',
   'TRANSLATOR',
+  'COUNCIL_MEMBER_1',
+  'COUNCIL_MEMBER_2',
+  'SECURITY_RED_TEAM',
+  'SECURITY_VERIFIER',
 ] as const;
 
 export function localAgentMayRun(agentType: string): boolean {
@@ -167,10 +174,21 @@ export type ConnectorTurnEvent =
   | { type: 'failed'; reason: string };
 
 /** What CoRoid answers: go on, say this to the agent, or end the agent's session. */
+const TURN_ENDS = [
+  'done',
+  'suspended',
+  'lost',
+  'timed_out',
+  'gave_up',
+  'interrupted',
+  'no_machine',
+] as const;
+export type ConnectorTurnEnd = (typeof TURN_ENDS)[number];
+
 export type ConnectorTurnDirective =
   | { action: 'continue' }
   | { action: 'say'; text: string }
-  | { action: 'end' };
+  | { action: 'end'; outcome?: ConnectorTurnEnd };
 
 /**
  * A person's machine as the portal lists it: one sign-in of a connector.
@@ -303,6 +321,7 @@ export function parseConnectorTurn(value: unknown): ConnectorTurn | null {
 }
 
 const MESSAGE_LIMIT = 200_000;
+export const CONNECTOR_REPORT_EVENT_LIMIT = 200;
 
 function turnEvent(value: unknown): ConnectorTurnEvent | null {
   if (!isRecord(value)) return null;
@@ -331,7 +350,8 @@ function turnEvent(value: unknown): ConnectorTurnEvent | null {
 export function parseConnectorTurnEvents(
   value: unknown
 ): ConnectorTurnEvent[] | null {
-  if (!Array.isArray(value) || value.length > 200) return null;
+  if (!Array.isArray(value) || value.length > CONNECTOR_REPORT_EVENT_LIMIT)
+    return null;
   const events = value.map(turnEvent);
   return events.every((event): event is ConnectorTurnEvent => event !== null)
     ? events
@@ -342,7 +362,10 @@ export function parseConnectorTurnEvents(
 export function parseConnectorTurnDirective(
   value: unknown
 ): ConnectorTurnDirective {
-  if (isRecord(value) && value.action === 'end') return { action: 'end' };
+  if (isRecord(value) && value.action === 'end') {
+    const outcome = TURN_ENDS.find(end => end === value.outcome);
+    return outcome ? { action: 'end', outcome } : { action: 'end' };
+  }
   if (
     isRecord(value) &&
     value.action === 'say' &&
