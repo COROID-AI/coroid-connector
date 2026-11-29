@@ -4,6 +4,18 @@ import {
 } from './protocol/local-agents.js';
 
 const OAUTH_TIMEOUT_MS = 30_000;
+const CLIENT_ID_PATTERN = /^[A-Za-z0-9._-]{1,256}$/;
+
+function assertValidClientId(clientId: string, status = 400): string {
+  if (!CLIENT_ID_PATTERN.test(clientId)) {
+    throw new OAuthRefusal(
+      status,
+      status === 200 ? 'invalid_response' : 'invalid_client',
+      'CoRoid client identifier is invalid'
+    );
+  }
+  return clientId;
+}
 
 /**
  * What the connector asks of CoRoid's authorization server (the one that
@@ -78,6 +90,7 @@ const tokenRequest = async (
     await answered(
       await fetch(`${api}/oauth/token`, {
         method: 'POST',
+        redirect: 'error',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams(form).toString(),
         signal: AbortSignal.timeout(OAUTH_TIMEOUT_MS),
@@ -94,6 +107,7 @@ export async function registerClient(
   const record = await answered(
     await fetch(`${api}/oauth/register`, {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         client_name: clientName,
@@ -106,7 +120,7 @@ export async function registerClient(
   if (!clientId) {
     throw new OAuthRefusal(200, 'invalid_response', 'CoRoid sent no client');
   }
-  return clientId;
+  return assertValidClientId(clientId, 200);
 }
 
 /** The approval page for this connector, to open in the person's browser. */
@@ -119,9 +133,10 @@ export function authorizeUrl(
     state: string;
   }
 ): string {
+  const clientId = assertValidClientId(input.clientId);
   const query = new URLSearchParams({
     response_type: 'code',
-    client_id: input.clientId,
+    client_id: clientId,
     redirect_uri: input.redirectUri,
     code_challenge: input.challenge,
     code_challenge_method: 'S256',
@@ -132,7 +147,7 @@ export function authorizeUrl(
   return `${api}/oauth/authorize?${query.toString()}`;
 }
 
-export const exchangeCode = (
+export const exchangeCode = async (
   api: string,
   input: {
     clientId: string;
@@ -140,23 +155,27 @@ export const exchangeCode = (
     code: string;
     verifier: string;
   }
-): Promise<Tokens> =>
-  tokenRequest(api, {
+): Promise<Tokens> => {
+  const clientId = assertValidClientId(input.clientId);
+  return tokenRequest(api, {
     grant_type: 'authorization_code',
     code: input.code,
-    client_id: input.clientId,
+    client_id: clientId,
     redirect_uri: input.redirectUri,
     code_verifier: input.verifier,
     resource: connectorResource(api),
   });
+};
 
-export const refreshTokens = (
+export const refreshTokens = async (
   api: string,
   input: { clientId: string; refreshToken: string }
-): Promise<Tokens> =>
-  tokenRequest(api, {
+): Promise<Tokens> => {
+  const clientId = assertValidClientId(input.clientId);
+  return tokenRequest(api, {
     grant_type: 'refresh_token',
     refresh_token: input.refreshToken,
-    client_id: input.clientId,
+    client_id: clientId,
     resource: connectorResource(api),
   });
+};

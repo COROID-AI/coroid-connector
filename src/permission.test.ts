@@ -183,6 +183,22 @@ describe('which tool calls a turn allows', () => {
     expect(permissionAnswer([], true)).toEqual({
       outcome: { outcome: 'cancelled' },
     });
+    expect(permissionAnswer([{ kind: 'allow_once' }], true)).toEqual({
+      outcome: { outcome: 'cancelled' },
+    });
+  });
+
+  it('requires consistent provider identifiers before granting a tool request', () => {
+    expect(
+      isCallToServer(SERVER, {
+        title: null,
+        rawInput: {
+          server: SERVER,
+          tool: 'read_file',
+          providerIdentifier: 'other',
+        },
+      })
+    ).toBe(false);
   });
 
   it('R7: allows CoRoid’s server in the forms Antigravity reports, and refuses spoofed names or titles', () => {

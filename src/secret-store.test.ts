@@ -1,6 +1,13 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { macKeychain, platformSecretStore, secretService, type Run, type SecretStore } from './secret-store.js';
 import { SignInStore, type SignIn } from './store.js';
 
@@ -73,7 +80,13 @@ describe('a sign-in with a credential store', () => {
     kept.write(signIn());
     const onDisk = readFileSync(file, 'utf8');
     expect(onDisk).not.toContain('SECRET');
-    expect(JSON.parse(onDisk)).toEqual({ api: API, clientId: 'client-1', accessTokenExpiresAt: 1_900_000_000_000, tokensIn: 'a test store' });
+    expect(JSON.parse(onDisk)).toEqual({
+      api: API,
+      clientId: 'client-1',
+      accessTokenExpiresAt: 1_900_000_000_000,
+      tokensIn: 'a test store',
+      scoped: true,
+    });
     expect(statSync(file).mode & 0o777).toBe(0o600);
     expect([...items.keys()]).toEqual([`${API} ${file}`]);
     expect(new SignInStore(file, API, () => undefined, store).read()).toEqual(signIn());
@@ -115,6 +128,56 @@ describe('a sign-in with a credential store', () => {
     expect(said).toEqual(['Its tokens are not in a test store']);
   });
 
+  it('keeps an existing state directory’s mode and reports the actual file fallback', () => {
+    const dir = mkdtempSync(join(scratch, 'settings-'));
+    chmodSync(dir, 0o750);
+    const file = join(dir, 'credentials.json');
+    const { store } = fakeStore({ failWrites: true });
+    const kept = new SignInStore(file, API, () => undefined, store);
+    kept.write(signIn());
+    expect(kept.where()).toBe('a file only you can read');
+    expect(statSync(dir).mode & 0o777).toBe(0o750);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const reopened = new SignInStore(file, API, () => undefined, store);
+    expect(reopened.read()).toEqual(signIn());
+    expect(reopened.where()).toBe('a file only you can read');
+  });
+
+  it('a damaged credential file never quotes raw file contents in the diagnostic', () => {
+    const file = fileFor();
+    const diagnostic: string[] = [];
+    writeFileSync(file, 'PRIVATE_CONTENT');
+    expect(
+      new SignInStore(
+        file,
+        API,
+        message => diagnostic.push(message),
+        null
+      ).read()
+    ).toBeNull();
+    expect(diagnostic).toHaveLength(1);
+    expect(diagnostic[0]).not.toContain('PRIVATE_CONTENT');
+  });
+
+  it('keeps a legacy organization’s keyring entry separate from a new sign-in', () => {
+    const { store, items } = fakeStore();
+    const legacy = Buffer.from(
+      JSON.stringify({
+        accessToken: 'older-access',
+        refreshToken: 'older-refresh',
+      })
+    ).toString('base64url');
+    store.write(API, legacy);
+    const file = fileFor();
+    const current = new SignInStore(file, API, () => undefined, store);
+    current.write(signIn());
+    expect(items.get(API)).toBe(legacy);
+    items.delete(API + ' ' + file);
+    expect(current.read()).toBeNull();
+    current.clear();
+    expect(items.get(API)).toBe(legacy);
+  });
+
   it('C6: a store that fails keeps the sign-in in the file, and says so', () => {
     const { store } = fakeStore({ failWrites: true });
     const file = fileFor();
@@ -151,6 +214,37 @@ describe('a sign-in with a credential store', () => {
     kept.write(signIn({ accessToken: 'cmp_at_SECRETrenewed' }));
     expect([...items.keys()]).toEqual([`${API} ${file}`]);
     expect(kept.read()?.accessToken).toBe('cmp_at_SECRETrenewed');
+  });
+
+  it('migrates a relative state directory to the same keyring account as its absolute path', () => {
+    const { store, items } = fakeStore();
+    const file = fileFor();
+    const oldPath = relative(process.cwd(), file);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        api: API,
+        clientId: 'client-1',
+        accessTokenExpiresAt: 1_900_000_000_000,
+        tokensIn: store.name,
+      })
+    );
+    store.write(
+      API + ' ' + oldPath,
+      Buffer.from(
+        JSON.stringify({
+          accessToken: 'old-access',
+          refreshToken: 'old-refresh',
+        })
+      ).toString('base64url')
+    );
+    const original = new SignInStore(oldPath, API, () => undefined, store);
+    expect(original.read()?.accessToken).toBe('old-access');
+    original.write(signIn());
+    expect(items.has(API + ' ' + oldPath)).toBe(false);
+    expect(new SignInStore(file, API, () => undefined, store).read()).toEqual(
+      signIn()
+    );
   });
 
   it('C8: the credential store is the caller’s choice, never a default', () => {
@@ -197,6 +291,14 @@ describe('the operating systems’ credential stores', () => {
     });
     expect(calls[1].args).toEqual(['find-generic-password', '-a', API, '-s', 'coroid-connector', '-w']);
     expect(calls[2].args).toEqual(['delete-generic-password', '-a', API, '-s', 'coroid-connector']);
+  });
+
+  it('rejects a multiline keychain item label before opening the interactive keychain tool', () => {
+    const { run, calls } = recorder();
+    expect(() => macKeychain(run).write('Research\nLaptop', SECRET)).toThrow(
+      /single line/
+    );
+    expect(calls).toHaveLength(0);
   });
 
   it('C2: the Secret Service gets the secret on standard input, never in the arguments', () => {

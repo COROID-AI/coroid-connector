@@ -97,11 +97,22 @@ coroid-connector doctor         # checks runtime, API reachability, auth, and al
 
 While running in an interactive terminal, the connector displays live connection status, detected coding tools, parallel active work slots (up to 4 by default, configurable via `--concurrency 1..8`), token statistics, and a timestamped activity log. Navigate the action bar and Control Menu with arrow keys, `Enter`, `Tab`, and `Esc` (or press `c` check, `v` basic/verbose, `p` pause/resume, `1`–`5` views, `q` quit), or pass `--plain` / `--json` for headless use.
 
+The activity log follows new entries until you scroll up. Use the arrow keys,
+`Page Up` / `Page Down`, or the mouse wheel to read earlier entries. `Home`
+jumps to the oldest entry and `End` resumes following the latest. Basic and
+Verbose each retain their latest 5,000 entries for the session. For a history
+that survives a restart, use `--log-file <path>`.
+
 `add` installs the agent's ACP adapter, which brings its own copy of the agent
 (about 350 MB), into `~/.coroid/connector/agents`. It installs exactly the
 packages the release's lockfile names (`src/adapters/<agent>/package-lock.json`,
 every package pinned by version and SHA-512) with `npm ci --ignore-scripts`.
 Nothing is downloaded when the connector runs.
+
+After upgrading to 0.7.1, run `coroid-connector add codex` or
+`coroid-connector add claude` for each agent you use, then restart the
+connector. This release uses Codex ACP 2.12.1 and Claude ACP 0.113.0.
+The Claude adapter requires Node 22 or newer.
 
 ## Verify a release
 

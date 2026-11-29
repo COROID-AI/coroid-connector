@@ -1,7 +1,21 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ADAPTERS, addAgent, adapterDirectory, installedAdapter } from './agent-install.js';
+import {
+  ADAPTERS,
+  addAgent,
+  adapterDirectory,
+  installedAdapter,
+} from './agent-install.js';
 import { agentProfiles } from './agent-profiles.js';
 import { probeAgent } from './probe.js';
 
@@ -29,7 +43,9 @@ import { probeAgent } from './probe.js';
  *    installed differently than tested.
  */
 // The real path: on macOS the temporary directory is a link, and a process reports where it really runs.
-const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'coroid-connector-install-')));
+const scratch = realpathSync(
+  mkdtempSync(join(tmpdir(), 'coroid-connector-install-'))
+);
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 let run = 0;
@@ -41,7 +57,10 @@ const home = () => {
 };
 
 /** A stand-in for npm: records how it was called, and installs the adapter's entry point unless told to fail. */
-function fakeNpm(dir: string, options: { fail?: boolean } = {}): { command: string[]; calls: () => Array<{ args: string[]; cwd: string }> } {
+function fakeNpm(
+  dir: string,
+  options: { fail?: boolean } = {}
+): { command: string[]; calls: () => Array<{ args: string[]; cwd: string }> } {
   const log = join(dir, 'npm-calls.jsonl');
   const script = join(dir, 'fake-npm.mjs');
   writeFileSync(
@@ -62,63 +81,140 @@ for (const name of Object.keys(manifest.dependencies)) {
   );
   return {
     command: [process.execPath, script],
-    calls: () => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []),
+    calls: () =>
+      existsSync(log)
+        ? readFileSync(log, 'utf8')
+            .split('\n')
+            .filter(Boolean)
+            .map(line => JSON.parse(line))
+        : [],
   };
 }
 
 describe('the release’s adapter lockfiles', () => {
-  it.each(['codex', 'claude'] as const)('I2: the %s lockfile pins every package by exact version and hash, from npm', agent => {
-    const { manifest, lockfile } = ADAPTERS[agent];
-    const packages = Object.entries(lockfile.packages as Record<string, { version?: string; resolved?: string; integrity?: string }>).filter(
-      ([path]) => path !== ''
-    );
-    expect(packages.length).toBeGreaterThan(3);
-    for (const [path, entry] of packages) {
-      expect([path, typeof entry.integrity === 'string' && entry.integrity.startsWith('sha512-')]).toEqual([path, true]);
-      expect([path, entry.resolved?.startsWith('https://registry.npmjs.org/')]).toEqual([path, true]);
+  it.each(['codex', 'claude'] as const)(
+    'I2: the %s lockfile pins every package by exact version and hash, from npm',
+    agent => {
+      const { manifest, lockfile } = ADAPTERS[agent];
+      const packages = Object.entries(
+        lockfile.packages as Record<
+          string,
+          { version?: string; resolved?: string; integrity?: string }
+        >
+      ).filter(([path]) => path !== '');
+      expect(packages.length).toBeGreaterThan(3);
+      for (const [path, entry] of packages) {
+        expect([
+          path,
+          typeof entry.integrity === 'string' &&
+            entry.integrity.startsWith('sha512-'),
+        ]).toEqual([path, true]);
+        expect([
+          path,
+          entry.resolved?.startsWith('https://registry.npmjs.org/'),
+        ]).toEqual([path, true]);
+      }
+      // The adapter itself by an exact version, and the lockfile made for exactly this manifest.
+      for (const version of Object.values(
+        manifest.dependencies as Record<string, string>
+      ))
+        expect(version).toMatch(/^\d+\.\d+\.\d+$/);
+      expect(lockfile.packages['']).toMatchObject({
+        dependencies: manifest.dependencies,
+      });
     }
-    // The adapter itself by an exact version, and the lockfile made for exactly this manifest.
-    for (const version of Object.values(manifest.dependencies as Record<string, string>)) expect(version).toMatch(/^\d+\.\d+\.\d+$/);
-    expect(lockfile.packages['']).toMatchObject({ dependencies: manifest.dependencies });
-  });
+  );
 });
 
 describe('adding an agent', () => {
+  it('preserves a working adapter when add runs again and serializes simultaneous installs', async () => {
+    const dir = home();
+    const npm = fakeNpm(dir);
+    const options = { home: dir, npm: npm.command, say: () => undefined };
+    const first = addAgent('codex', options);
+    expect(await addAgent('codex', options)).toBe(false);
+    expect(await first).toBe(true);
+    expect(
+      await addAgent('codex', {
+        ...options,
+        npm: fakeNpm(dir, { fail: true }).command,
+      })
+    ).toBe(true);
+    expect(npm.calls()).toHaveLength(1);
+    expect(installedAdapter(dir, 'codex')).toBeTruthy();
+  });
+
   it('I1, I6: installs the release’s lockfile with npm ci and no install scripts, in the connector’s own directory', async () => {
     const dir = home();
     const npm = fakeNpm(dir);
     const said: string[] = [];
-    expect(await addAgent('codex', { home: dir, npm: npm.command, say: line => said.push(line) })).toBe(true);
+    expect(
+      await addAgent('codex', {
+        home: dir,
+        npm: npm.command,
+        say: line => said.push(line),
+      })
+    ).toBe(true);
 
     const target = adapterDirectory(dir, 'codex');
-    expect(target.startsWith(join(dir, '.coroid', 'connector', 'agents'))).toBe(true);
+    expect(target.startsWith(join(dir, '.coroid', 'connector', 'agents'))).toBe(
+      true
+    );
     // I8: the settings that decide what a lockfile installs are stated, not left to the person's npm configuration.
     expect(npm.calls()).toEqual([
       {
-        args: ['ci', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps=false', '--strict-peer-deps=false'],
+        args: [
+          'ci',
+          '--ignore-scripts',
+          '--no-audit',
+          '--no-fund',
+          '--legacy-peer-deps=false',
+          '--strict-peer-deps=false',
+        ],
         cwd: target,
       },
     ]);
-    expect(JSON.parse(readFileSync(join(target, 'package-lock.json'), 'utf8'))).toEqual(ADAPTERS.codex.lockfile);
-    expect(JSON.parse(readFileSync(join(target, 'package.json'), 'utf8'))).toEqual(ADAPTERS.codex.manifest);
-    expect(statSync(join(dir, '.coroid', 'connector', 'agents')).mode & 0o777).toBe(0o700);
-    expect(installedAdapter(dir, 'codex')).toBe(join(target, 'node_modules', ADAPTERS.codex.package, 'dist', 'index.js'));
+    expect(
+      JSON.parse(readFileSync(join(target, 'package-lock.json'), 'utf8'))
+    ).toEqual(ADAPTERS.codex.lockfile);
+    expect(
+      JSON.parse(readFileSync(join(target, 'package.json'), 'utf8'))
+    ).toEqual(ADAPTERS.codex.manifest);
+    expect(
+      statSync(join(dir, '.coroid', 'connector', 'agents')).mode & 0o777
+    ).toBe(0o700);
+    expect(installedAdapter(dir, 'codex')).toBe(
+      join(target, 'node_modules', ADAPTERS.codex.package, 'dist', 'index.js')
+    );
     expect(said.join('\n')).toMatch(/Codex is added/);
   });
 
   it('I7: an install that failed leaves nothing that counts as added', async () => {
     const dir = home();
     const said: string[] = [];
-    expect(await addAgent('claude', { home: dir, npm: fakeNpm(dir, { fail: true }).command, say: line => said.push(line) })).toBe(false);
+    expect(
+      await addAgent('claude', {
+        home: dir,
+        npm: fakeNpm(dir, { fail: true }).command,
+        say: line => said.push(line),
+      })
+    ).toBe(false);
     expect(installedAdapter(dir, 'claude')).toBeNull();
     expect(said.join('\n')).toMatch(/could not be added/);
   });
 
   it('I4: an adapter added from another lockfile does not count as this release’s', async () => {
     const dir = home();
-    await addAgent('codex', { home: dir, npm: fakeNpm(dir).command, say: () => undefined });
+    await addAgent('codex', {
+      home: dir,
+      npm: fakeNpm(dir).command,
+      say: () => undefined,
+    });
     const target = adapterDirectory(dir, 'codex');
-    writeFileSync(join(target, 'package-lock.json'), JSON.stringify({ ...ADAPTERS.codex.lockfile, lockfileVersion: 2 }));
+    writeFileSync(
+      join(target, 'package-lock.json'),
+      JSON.stringify({ ...ADAPTERS.codex.lockfile, lockfileVersion: 2 })
+    );
     expect(installedAdapter(dir, 'codex')).toBeNull();
   });
 });
@@ -130,18 +226,37 @@ describe('an agent the connector starts', () => {
     if (!codex) throw new Error('No Codex profile');
     expect(codex.command).toBeNull();
     const report = await probeAgent(codex);
-    expect(report).toMatchObject({ id: 'codex', version: null, tried: false, state: 'not_working', models: null });
+    expect(report).toMatchObject({
+      id: 'codex',
+      version: null,
+      tried: false,
+      state: 'not_working',
+      models: null,
+    });
     expect(report.detail).toBe('Not added: run coroid-connector add codex');
   });
 
   it('I3, I5: one that is added starts from the connector’s directory with this Node, and none downloads', async () => {
     const dir = home();
-    await addAgent('claude', { home: dir, npm: fakeNpm(dir).command, say: () => undefined });
+    await addAgent('claude', {
+      home: dir,
+      npm: fakeNpm(dir).command,
+      say: () => undefined,
+    });
     const profiles = agentProfiles(dir);
     const claude = profiles.find(profile => profile.id === 'claude');
-    expect(claude?.command).toEqual([process.execPath, installedAdapter(dir, 'claude')]);
-    for (const profile of profiles) expect([profile.id, profile.command?.[0]]).not.toEqual([profile.id, 'npx']);
+    expect(claude?.command).toEqual([
+      process.execPath,
+      installedAdapter(dir, 'claude'),
+    ]);
+    for (const profile of profiles)
+      expect([profile.id, profile.command?.[0]]).not.toEqual([
+        profile.id,
+        'npx',
+      ]);
     // OpenCode is the person's own installation.
-    expect(profiles.find(profile => profile.id === 'opencode')?.command).toEqual(['opencode', 'acp']);
+    expect(
+      profiles.find(profile => profile.id === 'opencode')?.command
+    ).toEqual(['opencode', 'acp']);
   });
 });

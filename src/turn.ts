@@ -1,17 +1,16 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { CONNECTOR_REPORT_EVENT_LIMIT } from './protocol/local-agents.js';
 import type {
   ConnectorTurn,
   ConnectorTurnDirective,
   ConnectorTurnEvent,
 } from './protocol/local-agents.js';
-import { AcpFailure, startAgent } from './acp.js';
+import { AcpFailure, requireHttpTools, type AcpListener } from './acp.js';
 import { putOnModel } from './agent-models.js';
 import type { AgentProfile } from './agent-profiles.js';
 import { isCallToServer, permissionAnswer } from './permission.js';
-import { writeSwitchFiles } from './switch-files.js';
+import { startSwitchedAgent } from './switch-files.js';
+import { redactLogText } from './connector-state.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -25,6 +24,35 @@ const nonNegInt = (value: unknown): number | null =>
 const CANCEL_GRACE_MS = 300;
 /** A timer may fire a moment before the wall clock reaches the deadline it was set for. */
 const DEADLINE_SLACK_MS = 50;
+// The orchestrator's JSON middleware accepts 100 KiB. Leave room for the report envelope and sequence.
+const REPORT_EVENT_BYTES = 100 * 1024 - 128;
+
+function queueMessage(events: ConnectorTurnEvent[], text: string): void {
+  const event = { type: 'message', text } as const;
+  if (Buffer.byteLength(JSON.stringify(event)) < REPORT_EVENT_BYTES) {
+    events.push(event);
+    return;
+  }
+  // JSON escapes use at most six bytes per UTF-16 code unit. Split only messages
+  // that would exceed a whole request, and keep each Unicode character intact.
+  const chunkSize = Math.floor((REPORT_EVENT_BYTES - 64) / 6);
+  for (let start = 0; start < text.length; ) {
+    let end = Math.min(start + chunkSize, text.length);
+    const last = text.charCodeAt(end - 1);
+    if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
+    events.push({ type: 'message', text: text.slice(start, end) });
+    start = end;
+  }
+}
+
+export type ConnectorRunResult = 'ended' | 'failed' | 'lost' | 'unconfirmed';
+
+function resultOf(directive: ConnectorTurnDirective): ConnectorRunResult {
+  if (directive.action !== 'end' || !directive.outcome) return 'unconfirmed';
+  if (directive.outcome === 'done' || directive.outcome === 'suspended')
+    return 'ended';
+  return directive.outcome === 'lost' ? 'lost' : 'failed';
+}
 
 export interface TurnUsage {
   inputTokens: number;
@@ -63,11 +91,12 @@ export function extractUsage(source: unknown): TurnUsage | null {
 export function failureReason(
   error: Error,
   now: number,
-  deadline: number
+  deadline: number,
+  turnToken?: string
 ): string {
   return now >= deadline - DEADLINE_SLACK_MS
     ? 'The turn’s time limit passed'
-    : (error.message.split('\n')[0] ?? '').slice(0, 300);
+    : redactLogText(error.message, turnToken).split('\n')[0].slice(0, 300);
 }
 
 /** Waits up to `ms`, settling immediately if `signal` aborts, with no leaked timer. */
@@ -114,16 +143,46 @@ function pauseWithCancel(
  * When the turn is over the agent is stopped and the directory removed,
  * whatever happened.
  */
+/** Validates that `turn.tools.url` is an http(s) URL matching the configured API origin when provided. */
+export function isAllowedTurnToolsUrl(toolsUrl: string, api?: string): boolean {
+  let parsedTools: URL;
+  try {
+    parsedTools = new URL(toolsUrl);
+  } catch {
+    return false;
+  }
+  if (parsedTools.protocol !== 'https:' && parsedTools.protocol !== 'http:') {
+    return false;
+  }
+  if (api !== undefined) {
+    let parsedApi: URL;
+    try {
+      parsedApi = new URL(api);
+    } catch {
+      return false;
+    }
+    if (parsedApi.protocol !== 'https:' && parsedApi.protocol !== 'http:') {
+      return false;
+    }
+    if (parsedTools.origin !== parsedApi.origin) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function runTurn(input: {
   turn: ConnectorTurn;
   profile: AgentProfile;
+  /** Configured CoRoid API origin; when present, `turn.tools.url` must match its origin. */
+  api?: string;
   /** Tells CoRoid what happened since the last report, and returns what CoRoid wants next. */
   report(events: ConnectorTurnEvent[]): Promise<ConnectorTurnDirective>;
   reportEveryMs?: number;
   started?: (pid: number) => void;
   signal?: AbortSignal;
   observer?: TurnObserver;
-}): Promise<'ended' | 'failed'> {
+}): Promise<ConnectorRunResult> {
   const { turn, profile, observer } = input;
   if (!profile.command) {
     await input.report([
@@ -137,18 +196,24 @@ export async function runTurn(input: {
   // Plan 48: an agent that may not be used on this machine is not started, though it was when the machine connected.
   const refusal = profile.refuses?.() ?? null;
   if (refusal) {
-    await input.report([{ type: 'failed', reason: refusal }]);
+    await input.report([
+      { type: 'failed', reason: redactLogText(refusal, turn.tools.token) },
+    ]);
+    return 'failed';
+  }
+  if (!isAllowedTurnToolsUrl(turn.tools.url, input.api)) {
+    await input.report([
+      {
+        type: 'failed',
+        reason: 'The turn tools address does not match CoRoid’s origin',
+      },
+    ]);
     return 'failed';
   }
   const deadline = Date.now() + turn.timeLimitSeconds * 1000;
   const left = (): number => Math.max(deadline - Date.now(), 1);
   const server = `coroid_${randomBytes(6).toString('hex')}`;
   const switched = profile.ownToolsOff(server);
-  const command = [...profile.command, ...(switched.args ?? [])];
-  const directory = realpathSync(mkdtempSync(join(tmpdir(), 'coroid-turn-')));
-  writeSwitchFiles(directory, switched.files);
-  switched.prepare?.();
-
   // What the agent has said and not yet been reported: fragments are joined into whole messages.
   const unsent: ConnectorTurnEvent[] = [];
   let saying = '';
@@ -185,8 +250,9 @@ export async function runTurn(input: {
 
   const endMessage = (): void => {
     if (saying.trim()) {
-      unsent.push({ type: 'message', text: saying });
-      observer?.onMessage?.(saying);
+      const message = redactLogText(saying, turn.tools.token);
+      queueMessage(unsent, message);
+      observer?.onMessage?.(message);
     }
     saying = '';
   };
@@ -196,77 +262,125 @@ export async function runTurn(input: {
     { name: string | null; title: string | null; rawInput: unknown }
   >();
 
-  observer?.onActivity?.('Starting agent…');
-  const agent = startAgent(command, {
-    cwd: directory,
-    env: switched.env,
-    listener: {
-      notified: (method, params) => {
-        if (method !== 'session/update' || !isRecord(params.update)) return;
-        const update = params.update;
-        if (
-          update.sessionUpdate === 'agent_message_chunk' &&
-          isRecord(update.content)
-        ) {
-          saying += text(update.content.text) ?? '';
-          observer?.onActivity?.('Responding…');
-        } else if (update.sessionUpdate === 'tool_call') {
-          endMessage();
-          const id = text(update.toolCallId);
-          const name = text(update.name);
-          const title = text(update.title);
-          if (id) reported.set(id, { name, title, rawInput: update.rawInput });
-          const allowed = isCallToServer(server, {
-            name,
-            title,
-            rawInput: update.rawInput,
-          });
-          const label = name ?? title ?? 'tool';
-          observer?.onToolCall?.(label, allowed);
-          observer?.onActivity?.(
-            allowed ? `Calling ${label}` : `Blocked ${label}`
-          );
-        } else if (
-          update.sessionUpdate === 'usage_update' ||
-          update.sessionUpdate === 'usage' ||
-          update.sessionUpdate === 'token_usage'
-        ) {
-          const parsed = extractUsage(update);
-          if (parsed) recordUsage(parsed, true);
-        }
-      },
-      asked: (method, params) => {
-        if (method !== 'session/request_permission') return undefined;
-        const call = isRecord(params.toolCall) ? params.toolCall : {};
-        const known = reported.get(text(call.toolCallId) ?? '');
-        const name = text(call.name) ?? known?.name ?? null;
-        const title = text(call.title) ?? known?.title ?? null;
+  let sessionId: string | null = null;
+  const listener: AcpListener = {
+    notified: (method, params) => {
+      if (
+        method !== 'session/update' ||
+        !sessionId ||
+        params.sessionId !== sessionId ||
+        !isRecord(params.update)
+      )
+        return;
+      const update = params.update;
+      if (
+        update.sessionUpdate === 'agent_message_chunk' &&
+        isRecord(update.content)
+      ) {
+        saying += text(update.content.text) ?? '';
+        observer?.onActivity?.('Responding…');
+      } else if (update.sessionUpdate === 'tool_call') {
+        endMessage();
+        const id = text(update.toolCallId);
+        const name = text(update.name);
+        const title = text(update.title);
+        if (id) reported.set(id, { name, title, rawInput: update.rawInput });
         const allowed = isCallToServer(server, {
+          name,
+          title,
+          rawInput: update.rawInput,
+        });
+        const label = name ?? title ?? 'tool';
+        observer?.onToolCall?.(label, allowed);
+        observer?.onActivity?.(
+          allowed ? `Calling ${label}` : `Blocked ${label}`
+        );
+      } else if (
+        update.sessionUpdate === 'tool_call_update' &&
+        (update.status === 'completed' || update.status === 'failed')
+      ) {
+        if (typeof update.toolCallId === 'string')
+          reported.delete(update.toolCallId);
+      } else if (
+        update.sessionUpdate === 'usage_update' ||
+        update.sessionUpdate === 'usage' ||
+        update.sessionUpdate === 'token_usage'
+      ) {
+        const parsed = extractUsage(update);
+        if (parsed) recordUsage(parsed, true);
+      }
+    },
+    asked: (method, params) => {
+      if (method !== 'session/request_permission') return undefined;
+      const call = isRecord(params.toolCall) ? params.toolCall : {};
+      const known = reported.get(text(call.toolCallId) ?? '');
+      const name = text(call.name) ?? known?.name ?? null;
+      const title = text(call.title) ?? known?.title ?? null;
+      const allowed =
+        sessionId !== null &&
+        params.sessionId === sessionId &&
+        isCallToServer(server, {
           name,
           title,
           rawInput: call.rawInput ?? known?.rawInput,
         });
-        observer?.onPermission?.(name ?? title ?? 'unknown', allowed);
-        return permissionAnswer(
-          Array.isArray(params.options) ? params.options : [],
-          allowed
-        );
-      },
-      stderr: line => observer?.onStderr?.(line),
+      observer?.onPermission?.(name ?? title ?? 'unknown', allowed);
+      return permissionAnswer(
+        Array.isArray(params.options) ? params.options : [],
+        allowed
+      );
     },
-  });
-  if (agent.pid !== null) input.started?.(agent.pid);
+    stderr: line => observer?.onStderr?.(redactLogText(line, turn.tools.token)),
+  };
 
   const tell = async (
     event?: ConnectorTurnEvent
   ): Promise<ConnectorTurnDirective> => {
     endMessage();
     if (event) unsent.push(event);
-    return input.report(unsent.splice(0));
+    const pending = unsent.splice(0);
+    let first = 0;
+    let directive: ConnectorTurnDirective;
+    do {
+      let end = first;
+      let bytes = 0;
+      while (
+        end < pending.length &&
+        end - first < CONNECTOR_REPORT_EVENT_LIMIT
+      ) {
+        const size = Buffer.byteLength(JSON.stringify(pending[end])) + 1;
+        if (end > first && bytes + size > REPORT_EVENT_BYTES) break;
+        bytes += size;
+        end++;
+      }
+      directive = await input.report(pending.slice(first, end));
+      first = end;
+    } while (directive.action === 'continue' && first < pending.length);
+    return directive;
   };
 
-  let sessionId: string | null = null;
+  const settleReport = async (event: ConnectorTurnEvent) => {
+    let directive = await tell(event);
+    // A closed turn may still be waiting for its last tool result to settle the outcome.
+    while (directive.action === 'continue' && Date.now() < deadline) {
+      const wait = pauseWithCancel(
+        Math.min(left(), input.reportEveryMs ?? 3_000),
+        input.signal
+      );
+      if ((await wait.promise) === 'aborted') break;
+      directive = await tell();
+    }
+    return directive;
+  };
+
+  let agent: ReturnType<typeof startSwitchedAgent> | undefined;
   try {
+    observer?.onActivity?.('Starting agent…');
+    agent = startSwitchedAgent(profile.command, switched, 'coroid-turn-', {
+      listener,
+      signal: input.signal,
+    });
+    if (agent.pid !== null) input.started?.(agent.pid);
     observer?.onActivity?.('Initializing ACP…');
     const hello = await agent.request(
       'initialize',
@@ -282,17 +396,7 @@ export async function runTurn(input: {
     const capabilities = isRecord(hello.agentCapabilities)
       ? hello.agentCapabilities
       : {};
-    const hasMcpCaps = isRecord(capabilities.mcpCapabilities);
-    const mcp = hasMcpCaps
-      ? (capabilities.mcpCapabilities as Record<string, unknown>)
-      : {};
-    const supportsHttp =
-      mcp.http === true ||
-      (profile.assumesHttpMcp === true && mcp.http !== false);
-    if (!supportsHttp)
-      throw new AcpFailure(
-        `${profile.name} cannot use an MCP server over HTTP`
-      );
+    requireHttpTools(hello, profile);
     const takesSystemPrompt =
       isRecord(capabilities.sessionCapabilities) &&
       isRecord(capabilities.sessionCapabilities.systemPrompt);
@@ -301,7 +405,7 @@ export async function runTurn(input: {
     const session = await agent.request(
       'session/new',
       {
-        cwd: directory,
+        cwd: agent.directory,
         mcpServers: [
           {
             type: 'http',
@@ -386,31 +490,36 @@ export async function runTurn(input: {
           }).catch(() => undefined);
           return 'failed';
         }
-        if (answer === 'paused' && (await tell()).action === 'end') {
+        if (answer === 'paused') {
+          const directive = await tell();
+          if (directive.action !== 'end') continue;
           // The request is left unanswered on purpose: the agent is told to stop and then stopped.
           asked.catch(() => undefined);
-          return 'ended';
+          return resultOf(directive);
         }
       }
       if (answer.usage) recordUsage(answer.usage, false);
-      const directive = await tell({ type: 'stopped', reason: answer.stopped });
-      if (directive.action !== 'say') return 'ended';
+      const directive = await settleReport({
+        type: 'stopped',
+        reason: answer.stopped,
+      });
+      if (directive.action !== 'say') return resultOf(directive);
       next = directive.text;
     }
   } catch (error) {
     if (!(error instanceof AcpFailure)) throw error;
-    const reason = failureReason(error, Date.now(), deadline);
-    await tell({ type: 'failed', reason });
-    return 'failed';
+    const reason = failureReason(error, Date.now(), deadline, turn.tools.token);
+    const directive = await settleReport({ type: 'failed', reason });
+    return directive.action === 'end' && directive.outcome
+      ? resultOf(directive)
+      : 'failed';
   } finally {
-    if (sessionId) {
+    if (sessionId && agent) {
       // Told first, so that an agent that honours it ends its own work; then stopped either way.
       agent.notify('session/cancel', { sessionId });
       const grace = pauseWithCancel(CANCEL_GRACE_MS);
       await grace.promise;
     }
-    await agent.stop();
-    switched.cleanup?.();
-    rmSync(directory, { recursive: true, force: true });
+    await agent?.stop();
   }
 }

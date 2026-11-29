@@ -140,9 +140,32 @@ async function prompted(id, params) {
   note({ prompt: text });
   if (models.length > 0) note({ promptedOn: currentModel });
   if (mode === 'slow') return;
+  if (mode === 'report-burst') {
+    // Keep the first heartbeat in flight while the adapter keeps working.
+    while (!existsSync(flag('burst-after'))) await new Promise(resolve => setTimeout(resolve, 5));
+    for (let i = 0; i < 220; i++) {
+      say(`message ${i}`);
+      update({ sessionUpdate: 'tool_call', title: 'work' });
+    }
+    say('🙂\u0003'.repeat(70_000) + 'done');
+    update({ sessionUpdate: 'tool_call', title: 'backlog-ready' });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   if (mode === 'forgets' && session.prompts.length === 1) {
     say('I looked at the change.');
     return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  if (mode === 'mixed-sessions') {
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: 'previous-session',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Another session. ' },
+        },
+      },
+    });
   }
   say('Reading ');
   say('the change.');

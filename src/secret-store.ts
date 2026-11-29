@@ -37,6 +37,11 @@ export function macKeychain(run: Run = runTool): SecretStore {
       return found.status === 0 ? found.stdout.replace(/\n$/, '') : null;
     },
     write: (account, secret) => {
+      if (/\p{Cc}/u.test(account) || /\p{Cc}/u.test(secret)) {
+        throw new Error(
+          'Keychain item names and values must each occupy a single line'
+        );
+      }
       // `security -i` reads its commands from standard input, so the secret is on no command line.
       const done = run('security', ['-i'], `add-generic-password -U -a ${quoted(account)} -s ${quoted(SERVICE)} -w ${quoted(secret)}\n`);
       if (done.status !== 0) throw new Error(`security ended with ${done.status ?? 'no status'}`);
@@ -71,7 +76,7 @@ export function secretService(run: Run = runTool): SecretStore {
  * without a desktop session), which is found out by keeping and removing a
  * probe secret.
  */
-export function platformSecretStore(platform: NodeJS.Platform = process.platform, run: Run = runTool): SecretStore | null {
+export function platformSecretStore(platform: typeof process.platform = process.platform, run: Run = runTool): SecretStore | null {
   if (platform === 'darwin') return macKeychain(run);
   if (platform !== 'linux') return null;
   const keyring = secretService(run);

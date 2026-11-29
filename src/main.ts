@@ -7,6 +7,7 @@ import type {
   LocalAgentReport,
 } from './protocol/local-agents.js';
 import { addAgent, isAddableAgent } from './agent-install.js';
+import { browserOpenCommand } from './browser-open.js';
 import { formatModelName } from './agent-models.js';
 import { agentProfiles } from './agent-profiles.js';
 import { parseCliArgs, type ParsedCliArgs } from './cli-args.js';
@@ -71,6 +72,7 @@ Interactive TUI controls (while running):
   ◀ ▶ + Enter  Select & run action bar (Check, Basic/Verbose, Pause, Clear, Menu, Quit)
   Esc          Open Control Menu (or return to Overview) · ↑↓ navigate · Enter run
   Tab / 1–5    Switch views (Overview, Agents Inspector, Stats, Logs, Help)
+  Logs         ↑↓ or wheel to scroll · PgUp/PgDn for a page · Home for oldest · End to follow
   Shortcuts    c check · v verbose · p pause · q / Ctrl+C quit
 `;
 
@@ -90,19 +92,16 @@ function apiAddress(given: string | undefined): string | null {
 }
 
 function openInBrowser(url: string, start: boolean): void {
+  const commandSpec = browserOpenCommand(url);
+  if (!commandSpec) return;
   say(
     start
       ? 'Approve this machine in CoRoid. If no browser opens, open this address:'
       : 'Approve this machine in CoRoid. Open this address in a browser on this machine:'
   );
-  say(`  ${url}`);
+  say(`  ${commandSpec[commandSpec.length - 1]}`);
   if (!start) return;
-  const [command, ...args] =
-    process.platform === 'darwin'
-      ? ['open', url]
-      : process.platform === 'win32'
-        ? ['cmd', '/c', 'start', '', url]
-        : ['xdg-open', url];
+  const [command, ...args] = commandSpec;
   // No browser opener on this machine: the address is printed above.
   spawn(command, args, { stdio: 'ignore', detached: true })
     .on('error', () => undefined)
@@ -124,7 +123,8 @@ function foundOf(agent: LocalAgentReport): string {
 
 async function probeAllAgents(
   home: string,
-  state?: ConnectorState
+  state?: ConnectorState,
+  signal?: AbortSignal
 ): Promise<{ snapshots: AgentSnapshot[]; reports: LocalAgentReport[] }> {
   const profiles = agentProfiles(home);
   if (state) {
@@ -140,7 +140,7 @@ async function probeAllAgents(
     );
   }
   const reports = await Promise.all(
-    profiles.map(profile => probeAgent(profile))
+    profiles.map(profile => probeAgent(profile, { signal }))
   );
   const checkedAt = Date.now();
   const snapshots: AgentSnapshot[] = profiles.map((p, index) => ({
@@ -193,12 +193,6 @@ async function runConnector(
       })
     );
   }
-  const lock = holdLock(`${file}.lock`);
-  if (!lock) {
-    say('A connector is already running for this sign-in on this machine.');
-    return 1;
-  }
-
   const state = new ConnectorState({
     version: VERSION,
     machineName: name,
@@ -326,18 +320,21 @@ async function runConnector(
   process.on('SIGINT', onSigInt);
   process.on('SIGTERM', onSigTerm);
 
-  ui.start();
-  ui.log(
-    'info',
-    `CoRoid Connector v${VERSION} starting on ${name} (${process.platform}/${process.arch}) · API ${api} · max ${parsed.concurrency} parallel turns · auth in ${store.where()}`
-  );
-
   try {
+    ui.start();
+    ui.log(
+      'info',
+      `CoRoid Connector v${VERSION} starting on ${name} (${process.platform}/${process.arch}) · API ${api} · max ${parsed.concurrency} parallel turns · auth in ${store.where()}`
+    );
     const session = new Session(store);
     const describe = async (): Promise<ConnectorDescription> => {
       ui.log('info', 'Scanning coding agents on this machine…');
       const started = Date.now();
-      const { snapshots, reports } = await probeAllAgents(homedir(), state);
+      const { snapshots, reports } = await probeAllAgents(
+        homedir(),
+        state,
+        stop.signal
+      );
       rechecking = false;
       const ready = reports.filter(r => r.state === 'ready' && r.tried).length;
       ui.log(
@@ -391,10 +388,18 @@ async function runConnector(
         );
       },
       work: async turn => {
+        const turnDeadline = Date.now() + turn.timeLimitSeconds * 1000;
+        let sequence = 0;
         const report = (
           events: ConnectorTurnEvent[]
         ): Promise<ConnectorTurnDirective> =>
-          reportTurn(api, session, turn.id, events);
+          reportTurn(api, session, turn.id, events, {
+            sequence: ++sequence,
+            signal: events.some(event => event.type === 'failed')
+              ? undefined
+              : forceCancelTurns.signal,
+            retryUntil: turnDeadline,
+          });
         const profile = agentProfiles(homedir()).find(
           known => known.id === turn.agent
         );
@@ -433,6 +438,7 @@ async function runConnector(
         ui.log('work', `Started ${summaryParts.join(' · ')}`);
 
         const outcome = await runTurn({
+          api,
           turn,
           profile,
           report,
@@ -479,6 +485,12 @@ async function runConnector(
               );
             },
           },
+        }).catch((error: unknown) => {
+          ui.log(
+            'error',
+            `[#${active.slot}] ${profile.name}: ${error instanceof Error ? error.message : String(error)}`
+          );
+          return 'failed' as const;
         });
         const done = state.finishTurn(turn.id, outcome);
         const duration = done ? formatDuration(done.durationMs) : '0s';
@@ -487,11 +499,15 @@ async function runConnector(
             ? ` · tokens ↑${formatTokens(done.inputTokens)} ↓${formatTokens(done.outputTokens)}`
             : '';
         const toolText = done ? ` · ${done.toolCalls} tool call(s)` : '';
+        const message = {
+          ended: `finished in ${duration}${toolText}${tokText}.`,
+          lost: `lost contact with CoRoid. The local turn ended after ${duration}${toolText}.`,
+          failed: `did not finish its turn (${duration}).`,
+          unconfirmed: `ended its session after ${duration}. The server did not report the outcome.`,
+        }[outcome];
         ui.log(
           outcome === 'ended' ? 'work' : 'warn',
-          outcome === 'ended'
-            ? `[#${active.slot}] ${profile.name} finished in ${duration}${toolText}${tokText}.`
-            : `[#${active.slot}] ${profile.name} did not finish (${duration}); CoRoid continues on its cloud model.`
+          `[#${active.slot}] ${profile.name} ${message}`
         );
       },
       sleep,
@@ -515,7 +531,7 @@ async function runConnector(
   } finally {
     process.off('SIGINT', onSigInt);
     process.off('SIGTERM', onSigTerm);
-    lock.release();
+    ui.stop();
   }
 }
 
@@ -536,6 +552,7 @@ async function logout(api: string, file: string): Promise<number> {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ token: signedIn.refreshToken }).toString(),
+    redirect: 'error',
     signal: AbortSignal.timeout(15_000),
   }).then(
     response => response.ok,
@@ -591,7 +608,7 @@ export async function main(args: string[]): Promise<number> {
     const report = await runDoctor({ api, file });
     if (parsed.json) {
       say(JSON.stringify(report, null, 2));
-      return 0;
+      return parsed.command === 'doctor' && !report.apiReachable ? 1 : 0;
     }
     if (parsed.command === 'doctor') {
       say(formatDoctorReport(report));
@@ -612,8 +629,20 @@ export async function main(args: string[]): Promise<number> {
     );
     return 0;
   }
-  if (parsed.command === 'logout') return logout(api, file);
-  return runConnector(api, name, file, parsed);
+  const lock = holdLock(file + '.lock');
+  if (!lock) {
+    say(
+      'A connector is already running for this sign-in. Stop it before starting another connector or signing out.'
+    );
+    return 1;
+  }
+  try {
+    return parsed.command === 'logout'
+      ? await logout(api, file)
+      : await runConnector(api, name, file, parsed);
+  } finally {
+    lock.release();
+  }
 }
 
 main(process.argv.slice(2)).then(

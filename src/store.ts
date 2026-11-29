@@ -2,12 +2,13 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { SecretStore } from './secret-store.js';
 
 /** A connector's sign-in at one CoRoid address. The tokens are secrets: they are never printed. */
@@ -35,6 +36,8 @@ interface KeptElsewhere {
   accessTokenExpiresAt: number;
   /** The store's name, as `SecretStore.name` gives it. */
   tokensIn: string;
+  /** New files bind to the absolute state-file path. Older ones used the spelling passed at startup. */
+  scoped?: boolean;
 }
 
 const FILE_ONLY = 'a file only you can read';
@@ -49,21 +52,56 @@ const entryFor = (api: string, file: string): string => `${api} ${file}`;
 
 /** The tokens as one value a store keeps: base64url of their JSON, so no character needs quoting anywhere. */
 const sealed = (signIn: SignIn): string =>
-  Buffer.from(JSON.stringify({ accessToken: signIn.accessToken, refreshToken: signIn.refreshToken }), 'utf8').toString('base64url');
+  Buffer.from(
+    JSON.stringify({
+      accessToken: signIn.accessToken,
+      refreshToken: signIn.refreshToken,
+    }),
+    'utf8'
+  ).toString('base64url');
 
-function unsealed(value: string): { accessToken: string; refreshToken: string } | null {
+function unsealed(
+  value: string
+): { accessToken: string; refreshToken: string } | null {
   const content = parsed(Buffer.from(value, 'base64url').toString('utf8'));
-  if (!('value' in content) || typeof content.value !== 'object' || content.value === null) return null;
-  const { accessToken, refreshToken } = content.value as Record<string, unknown>;
-  return typeof accessToken === 'string' && typeof refreshToken === 'string' ? { accessToken, refreshToken } : null;
+  if (
+    !('value' in content) ||
+    typeof content.value !== 'object' ||
+    content.value === null
+  )
+    return null;
+  const { accessToken, refreshToken } = content.value as Record<
+    string,
+    unknown
+  >;
+  return typeof accessToken === 'string' && typeof refreshToken === 'string'
+    ? { accessToken, refreshToken }
+    : null;
 }
 
 function asKeptElsewhere(value: unknown, api: string): KeptElsewhere | null {
   if (typeof value !== 'object' || value === null) return null;
-  const { clientId, accessTokenExpiresAt, tokensIn } = value as Record<string, unknown>;
-  if ((value as Record<string, unknown>).api !== api) return null;
-  if (typeof clientId !== 'string' || typeof accessTokenExpiresAt !== 'number' || typeof tokensIn !== 'string') return null;
-  return { api, clientId, accessTokenExpiresAt, tokensIn };
+  const {
+    api: savedApi,
+    clientId,
+    accessTokenExpiresAt,
+    tokensIn,
+    scoped,
+  } = value as Record<string, unknown>;
+  if (savedApi !== api) return null;
+  if (
+    typeof clientId !== 'string' ||
+    typeof accessTokenExpiresAt !== 'number' ||
+    typeof tokensIn !== 'string'
+  )
+    return null;
+  return {
+    api,
+    clientId,
+    accessTokenExpiresAt,
+    tokensIn,
+    scoped: scoped === true,
+  };
 }
 
 function asSignIn(value: unknown, api: string): SignIn | null {
@@ -86,8 +124,9 @@ function asSignIn(value: unknown, api: string): SignIn | null {
 function parsed(content: string): { value: unknown } | { failure: string } {
   try {
     return { value: JSON.parse(content) };
-  } catch (error) {
-    return { failure: error instanceof Error ? error.message : String(error) };
+  } catch {
+    // A JSON parser error can contain an excerpt of the damaged credential file.
+    return { failure: 'The saved sign-in is not valid JSON' };
   }
 }
 
@@ -99,6 +138,9 @@ function parsed(content: string): { value: unknown } | { failure: string } {
  * never leaves half a file.
  */
 export class SignInStore {
+  private legacyAccount: string | null = null;
+  private savedLocation: string | null = null;
+
   constructor(
     private readonly file: string,
     private readonly api: string,
@@ -112,10 +154,11 @@ export class SignInStore {
 
   /** Where the tokens are kept, in words. */
   where(): string {
-    return this.secrets?.name ?? FILE_ONLY;
+    return this.savedLocation ?? this.secrets?.name ?? FILE_ONLY;
   }
 
   read(): SignIn | null {
+    this.legacyAccount = null;
     if (!existsSync(this.file)) return null;
     const content = parsed(readFileSync(this.file, 'utf8'));
     if (!('value' in content)) {
@@ -124,45 +167,77 @@ export class SignInStore {
     }
     // A sign-in kept whole in the file: written where there is no store, or by a connector before 0.5.1.
     const whole = asSignIn(content.value, this.api);
-    if (whole) return whole;
+    if (whole) {
+      this.savedLocation = FILE_ONLY;
+      return whole;
+    }
     const elsewhere = asKeptElsewhere(content.value, this.api);
     if (!elsewhere) {
       this.unreadable('It is not a sign-in for this CoRoid address');
       return null;
     }
-    // A sign-in 0.5.2 kept under the address alone is read there until its next write moves it.
-    const kept = this.secrets?.read(this.entry) ?? this.secrets?.read(this.api);
-    const tokens = kept ? unsealed(kept) : null;
+    this.savedLocation = elsewhere.tokensIn;
+    const accounts = elsewhere.scoped
+      ? [this.entry]
+      : [...new Set([this.entry, entryFor(this.api, this.file), this.api])];
+    let tokens = null;
+    for (const account of accounts) {
+      const value = this.secrets?.read(account);
+      if (!value) continue;
+      tokens = unsealed(value);
+      if (tokens && account !== this.entry) this.legacyAccount = account;
+      break;
+    }
     if (!tokens) {
       this.unreadable(`Its tokens are not in ${elsewhere.tokensIn}`);
       return null;
     }
-    return { api: this.api, clientId: elsewhere.clientId, accessTokenExpiresAt: elsewhere.accessTokenExpiresAt, ...tokens };
+    return {
+      api: this.api,
+      clientId: elsewhere.clientId,
+      accessTokenExpiresAt: elsewhere.accessTokenExpiresAt,
+      ...tokens,
+    };
   }
 
   write(signIn: SignIn): void {
-    if (this.secrets) {
-      const kept = this.keptInStore(signIn, this.secrets);
-      if (kept) return this.writeFile({ api: signIn.api, clientId: signIn.clientId, accessTokenExpiresAt: signIn.accessTokenExpiresAt, tokensIn: kept });
-    }
-    this.writeFile(signIn);
+    const kept = this.secrets ? this.keptInStore(signIn, this.secrets) : null;
+    this.writeFile(
+      kept
+        ? {
+            api: signIn.api,
+            clientId: signIn.clientId,
+            accessTokenExpiresAt: signIn.accessTokenExpiresAt,
+            tokensIn: kept,
+            scoped: true,
+          }
+        : signIn
+    );
+    this.savedLocation = kept ?? FILE_ONLY;
+    this.clearLegacy();
   }
 
   clear(): void {
     this.secrets?.remove(this.entry);
+    this.clearLegacy();
     rmSync(this.file, { force: true });
+    this.savedLocation = null;
   }
 
   private get entry(): string {
-    return entryFor(this.api, this.file);
+    return entryFor(this.api, resolve(this.file));
+  }
+
+  private clearLegacy(): void {
+    if (!this.legacyAccount) return;
+    this.secrets?.remove(this.legacyAccount);
+    this.legacyAccount = null;
   }
 
   /** The store's name when it kept the tokens; null when it did not, and the person is told. */
   private keptInStore(signIn: SignIn, secrets: SecretStore): string | null {
     try {
       secrets.write(this.entry, sealed(signIn));
-      // A 0.5.2 entry under the address alone is this sign-in's, read once; it does not stay for another to take.
-      secrets.remove(this.api);
       return secrets.name;
     } catch (error) {
       this.say(
@@ -175,12 +250,18 @@ export class SignInStore {
   private writeFile(content: SignIn | KeptElsewhere): void {
     const directory = dirname(this.file);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    chmodSync(directory, 0o700);
-    const neighbour = `${this.file}.${process.pid}.new`;
-    writeFileSync(neighbour, `${JSON.stringify(content, null, 2)}\n`, {
-      mode: 0o600,
-    });
-    chmodSync(neighbour, 0o600);
-    renameSync(neighbour, this.file);
+    // A user may point --state-dir at an existing shared directory. Only the
+    // private temporary directory and credential file belong to the connector.
+    const staging = mkdtempSync(join(directory, '.sign-in-'));
+    try {
+      const next = join(staging, 'sign-in.json');
+      writeFileSync(next, JSON.stringify(content, null, 2) + '\n', {
+        mode: 0o600,
+      });
+      chmodSync(next, 0o600);
+      renameSync(next, this.file);
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
   }
 }

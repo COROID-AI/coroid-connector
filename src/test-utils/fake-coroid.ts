@@ -17,6 +17,7 @@ export interface FakeCoroid {
   tokenRequests: Array<Record<string, string>>;
   /** Every request for work: the token it carried and its body. */
   polls: Array<{ token: string | null; body: unknown }>;
+  onPollReceived?(): void;
   /** What the next requests for work are answered with, in order; then 200 with no work. */
   pollAnswers: Array<{ status: number; body?: unknown } | 'drop'>;
   /** What the next refresh requests are answered with instead of new tokens. */
@@ -153,6 +154,7 @@ export async function startFakeCoroid(): Promise<FakeCoroid> {
       if (request.method === 'POST' && url.pathname === '/connector/v1/poll') {
         const token = request.headers.authorization?.replace(/^Bearer /, '') ?? null;
         fake.polls.push({ token, body: JSON.parse((await readBody(request)) || 'null') });
+        fake.onPollReceived?.();
         const scripted = fake.pollAnswers.shift();
         if (scripted === 'drop') return request.socket.destroy();
         if (scripted) return answer(scripted.status, scripted.body ?? {});
@@ -166,6 +168,7 @@ export async function startFakeCoroid(): Promise<FakeCoroid> {
   const { port } = server.address() as AddressInfo;
   return {
     ...fake,
+    set onPollReceived(callback: FakeCoroid['onPollReceived']) { fake.onPollReceived = callback; },
     get authorizations() { return fake.authorizations; },
     get tokenRequests() { return fake.tokenRequests; },
     get polls() { return fake.polls; },

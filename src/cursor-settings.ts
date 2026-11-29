@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /**
@@ -15,14 +15,34 @@ import { join } from 'node:path';
  */
 export function cursorSettingsRefusal(home: string): string | null {
   const file = join(home, '.cursor', 'cli-config.json');
-  if (!existsSync(file)) return null;
+  const unknown = `Cursor's settings (${file}) could not be read, so CoRoid cannot tell whether Cursor asks before it uses a tool`;
   let settings: unknown;
   try {
     settings = JSON.parse(readFileSync(file, 'utf8'));
-  } catch {
-    return `Cursor's settings (${file}) could not be read, so CoRoid cannot tell whether Cursor asks before it uses a tool`;
+  } catch (error) {
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      error.code === 'ENOENT'
+    )
+      return null;
+    return unknown;
   }
-  const record = typeof settings === 'object' && settings !== null ? (settings as Record<string, unknown>) : {};
+  if (
+    typeof settings !== 'object' ||
+    settings === null ||
+    Array.isArray(settings)
+  )
+    return unknown;
+  const record = settings as Record<string, unknown>;
+  if (
+    (record.approvalMode !== undefined &&
+      typeof record.approvalMode !== 'string') ||
+    (record.autoAcceptWebSearch !== undefined &&
+      typeof record.autoAcceptWebSearch !== 'boolean')
+  )
+    return unknown;
   const mode = record.approvalMode;
   if (mode !== undefined && mode !== 'allowlist') {
     return `Cursor is set to approval mode "${String(mode)}", in which it runs some tools without asking. Set it to ask first ("allowlist"), and CoRoid can use it`;

@@ -3,6 +3,6 @@
   "private": true,
   "description": "The codex ACP adapter, as the CoRoid connector installs it",
   "dependencies": {
-    "@agentclientprotocol/codex-acp": "2.6.0"
+    "@agentclientprotocol/codex-acp": "2.12.1"
   }
 }

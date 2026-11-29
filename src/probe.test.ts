@@ -102,6 +102,190 @@ const alive = (pid: number): boolean => {
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 describe('what the connector finds out about an agent', () => {
+  it.each([
+    ['codex', 'CODEX_PATH'],
+    ['claude', 'CLAUDE_CODE_EXECUTABLE'],
+  ])(
+    'runs the pinned %s engine even when the parent has an executable override',
+    async (agent, override) => {
+      const pinned = AGENT_PROFILES.find(known => known.id === agent);
+      if (!pinned) throw new Error(`Missing ${agent} profile`);
+      const record = join(scratch, `${agent}-environment.json`);
+      const parent = jest.replaceProperty(process, 'env', {
+        ...process.env,
+        [override]: 'alternate-engine',
+        STAND_IN_UNRELATED: 'keep',
+      });
+      try {
+        await probeAgent({
+          ...pinned,
+          command: [
+            process.execPath,
+            '-e',
+            `
+          const [override, record, standIn] = process.argv.slice(1);
+          require('node:fs').writeFileSync(record, JSON.stringify({
+            hasOverride: Object.hasOwn(process.env, override),
+            unrelated: process.env.STAND_IN_UNRELATED,
+          }));
+          import(require('node:url').pathToFileURL(standIn).href);
+        `,
+            override,
+            record,
+            STAND_IN,
+          ],
+        });
+        expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({
+          hasOverride: false,
+          unrelated: 'keep',
+        });
+        expect(process.env[override]).toBe('alternate-engine');
+      } finally {
+        parent.restore();
+      }
+    }
+  );
+
+  // A probe must match what a real turn can use. Broken setup must be cleaned up,
+  // and an unresponsive adapter must not keep the connector running after quit.
+  it('reports an incompatible transport or missing ACP session as unavailable', async () => {
+    expect(await probeAgent(profile('no-http'))).toMatchObject({
+      state: 'not_working',
+    });
+    expect(
+      await probeAgent(
+        profile('ready', {
+          command: [
+            process.execPath,
+            '-e',
+            `require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method } = JSON.parse(line);
+        const result = method === 'initialize' ? { agentCapabilities: { mcpCapabilities: { http: true } } } : {};
+        console.log(JSON.stringify({ id, jsonrpc: '2.0', result }));
+      });`,
+          ],
+        })
+      )
+    ).toMatchObject({ state: 'not_working' });
+  });
+
+  it('cleans up a partially prepared switch and reports the broken agent', async () => {
+    const marker = join(scratch, 'partial');
+    const broken = profile('ready', {
+      ownToolsOff: () => ({
+        prepare() {
+          writeFileSync(marker, 'partial');
+          throw new Error('Could not prepare local configuration');
+        },
+        cleanup() {
+          rmSync(marker, { force: true });
+        },
+      }),
+    });
+    expect(await probeAgent(broken)).toMatchObject({
+      state: 'not_working',
+      detail: expect.stringContaining('Could not prepare'),
+    });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('keeps adapter stderr local and redacts credentials from scan failure details', async () => {
+    const exited = await probeAgent(
+      profile('exits', {
+        command: [
+          process.execPath,
+          '-e',
+          "console.error('local diagnostic text'); process.exitCode = 2;",
+        ],
+      })
+    );
+    expect(exited.detail).toContain('exit code 2');
+    expect(exited.detail).not.toContain('local diagnostic text');
+    const signIn = await probeAgent(
+      profile('exits', {
+        command: [
+          process.execPath,
+          '-e',
+          "console.error('Please sign in for private-example-user'); console.error('shutting down'); process.exitCode = 3;",
+        ],
+      })
+    );
+    expect(signIn.state).toBe('sign_in_needed');
+    expect(signIn.detail).not.toContain('private-example-user');
+    const refused = await probeAgent(
+      profile('ready', {
+        ownToolsOff: () => ({
+          prepare() {
+            throw new Error('Refused Bearer example-test-credential');
+          },
+        }),
+      })
+    );
+    expect(refused.detail).toBe('Refused Bearer [redacted]');
+  });
+
+  it('closes ACP stdin so an adapter can dispose its sidecar before exiting', async () => {
+    const disposed = join(scratch, 'disposed');
+    const command = [
+      process.execPath,
+      '-e',
+      `
+      process.stdin.once('end', () => require('node:fs').writeFileSync(process.argv[1], 'disposed'));
+      import(require('node:url').pathToFileURL(process.argv[2]).href);
+    `,
+      disposed,
+      STAND_IN,
+    ];
+    expect(await probeAgent(profile('ready', { command }))).toMatchObject({
+      state: 'ready',
+    });
+    expect(existsSync(disposed)).toBe(true);
+  });
+
+  it('allows quitting a scan while the adapter is still initializing', async () => {
+    const controller = new AbortController();
+    const pids: number[] = [];
+    const report = await probeAgent(profile('silent'), {
+      timeoutMs: 2_000,
+      signal: controller.signal,
+      started(pid) {
+        pids.push(pid);
+        controller.abort();
+      },
+    });
+    expect(report).toMatchObject({
+      state: 'not_working',
+      detail: expect.stringMatching(/stopped/i),
+    });
+    expect(pids).toHaveLength(1);
+    expect(alive(pids[0])).toBe(false);
+  });
+
+  it('continues servicing the connector while a CLI reports its version', async () => {
+    const waiting = join(scratch, 'waiting');
+    const released = join(scratch, 'released');
+    const slowVersion = [
+      process.execPath,
+      '-e',
+      `const fs = require('node:fs');
+      fs.writeFileSync(process.argv[1], 'waiting');
+      setInterval(() => { if (fs.existsSync(process.argv[2])) { console.log('2.2.9'); process.exit(0); } }, 10);
+      setTimeout(() => process.exit(1), 2000);`,
+      waiting,
+      released,
+    ];
+    const timer = setInterval(() => {
+      if (existsSync(waiting)) writeFileSync(released, 'released');
+    }, 10);
+    try {
+      expect(
+        await probeAgent(profile('ready', { versionCommand: slowVersion }, ''))
+      ).toMatchObject({ version: '2.2.9' });
+    } finally {
+      clearInterval(timer);
+    }
+  });
+
   it('A5, A6: opens a session in a new, empty directory with the profile’s switch, and stops the agent', async () => {
     const pids: number[] = [];
     const report = await probeAgent(profile('ready'), {
@@ -286,18 +470,20 @@ describe('what the connector finds out about an agent', () => {
     );
     expect(tried.antigravity.tried('1.5.14')).toBe(true);
     expect(tried.antigravity.tried('1.4.0')).toBe(false);
-    expect(tried.claude.tried('0.109.1')).toBe(true);
-    expect(tried.codex.tried('2.6.0')).toBe(true);
+    expect(tried.claude.tried('0.109.1')).toBe(false);
+    expect(tried.claude.tried('0.113.0')).toBe(true);
+    expect(tried.codex.tried('2.12.1')).toBe(true);
+    expect(tried.codex.tried('2.6.0')).toBe(false);
     expect(tried.opencode.tried('2.2.7')).toBe(true);
     // Cursor's CLI updates itself; the profile takes the builds of the month it was tried in (Plan 48).
     expect(tried.cursor.tried('2026.11.13-eacade1')).toBe(true);
     expect(tried.cursor.tried('2026.12.01-0a1b2c3')).toBe(false);
     // Claude and Codex are installed at the adapter version that was tried (Plan 48a), not at whatever is newest.
     expect(ADAPTERS.claude.manifest.dependencies).toEqual({
-      '@agentclientprotocol/claude-agent-acp': '0.109.1',
+      '@agentclientprotocol/claude-agent-acp': '0.113.0',
     });
     expect(ADAPTERS.codex.manifest.dependencies).toEqual({
-      '@agentclientprotocol/codex-acp': '2.6.0',
+      '@agentclientprotocol/codex-acp': '2.12.1',
     });
   });
 
@@ -391,6 +577,10 @@ describe('what the connector finds out about an agent', () => {
     expect(refusal()).toMatch(/web search/i);
     settings('{ not json');
     expect(refusal()).toMatch(/could not be read/);
+    for (const malformed of [null, [], { autoAcceptWebSearch: 'yes' }]) {
+      settings(JSON.stringify(malformed));
+      expect(refusal()).toMatch(/cannot tell/);
+    }
   });
 
   it('A14: Antigravity starts with isolated strict settings, disables default customizations, and cleans up its temporary CLI dir', () => {

@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -55,6 +56,38 @@ describe('one connector per sign-in', () => {
     writeFileSync(file, '1');
     mine?.release();
     expect(readFileSync(file, 'utf8')).toBe('1');
+  });
+
+  it('a simultaneous recovery cannot remove a newly acquired lock', () => {
+    writeFileSync(file, 'abandoned lock');
+    const remove = fs.rmSync;
+    let peer: ReturnType<typeof holdLock> = null;
+    let entered = false;
+    const interleave = jest
+      .spyOn(fs, 'rmSync')
+      .mockImplementation((path, options) => {
+        if (path === file && !entered) {
+          entered = true;
+          peer = holdLock(file);
+        }
+        return remove(path, options);
+      });
+    try {
+      const mine = holdLock(file);
+      expect([mine, peer].filter(Boolean)).toHaveLength(1);
+      expect(readFileSync(file, 'utf8')).toBe(String(process.pid));
+    } finally {
+      interleave.mockRestore();
+    }
+  });
+
+  it('releasing an already released handle leaves a later lock owned by this process alone', () => {
+    const original = holdLock(file);
+    original?.release();
+    const later = holdLock(file);
+    original?.release();
+    expect(holdLock(file)).toBeNull();
+    later?.release();
   });
 
   it('K4: the connector reports the version of its package', () => {
