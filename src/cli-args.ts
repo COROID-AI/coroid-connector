@@ -23,6 +23,8 @@ export interface ParsedCliArgs {
   verbose: boolean;
   plain: boolean;
   json: boolean;
+  /** Lets the machine sleep while turns run (it is kept awake by default). */
+  allowSleep: boolean;
 }
 
 export interface CliArgError {
@@ -63,6 +65,7 @@ export function parseCliArgs(args: string[]): ParsedCliArgs | CliArgError {
   let verbose = false;
   let plain = false;
   let json = false;
+  let allowSleep = false;
 
   for (let i = 0; i < args.length; i += 1) {
     const raw = args[i] ?? '';
@@ -80,6 +83,7 @@ export function parseCliArgs(args: string[]): ParsedCliArgs | CliArgError {
         verbose,
         plain,
         json,
+        allowSleep,
       };
     }
     if (raw === '--version' || raw === '-V') {
@@ -96,6 +100,7 @@ export function parseCliArgs(args: string[]): ParsedCliArgs | CliArgError {
         verbose,
         plain,
         json,
+        allowSleep,
       };
     }
     if (raw === '--no-browser') {
@@ -112,6 +117,10 @@ export function parseCliArgs(args: string[]): ParsedCliArgs | CliArgError {
     }
     if (raw === '--json') {
       json = true;
+      continue;
+    }
+    if (raw === '--allow-sleep') {
+      allowSleep = true;
       continue;
     }
     if (raw.startsWith('--')) {
@@ -194,5 +203,6 @@ export function parseCliArgs(args: string[]): ParsedCliArgs | CliArgError {
     verbose,
     plain,
     json,
+    allowSleep,
   };
 }

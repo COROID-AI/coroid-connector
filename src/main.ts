@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { homedir, hostname } from 'node:os';
 import type {
   ConnectorDescription,
+  ConnectorTurn,
   ConnectorTurnDirective,
   ConnectorTurnEvent,
   LocalAgentReport,
@@ -25,6 +26,7 @@ import {
   type InteractiveCommand,
 } from './connector-state.js';
 import { formatDoctorReport, runDoctor } from './doctor.js';
+import { KeepAwake, platformInhibitor } from './keep-awake.js';
 import { holdLock } from './lock.js';
 import { probeAgent } from './probe.js';
 import { platformSecretStore } from './secret-store.js';
@@ -63,6 +65,8 @@ Options:
   --plain, --no-ui     Stream timestamped plain text logs instead of the interactive UI
   --json               Emit structured JSON (NDJSON for run, JSON object for status/doctor)
   --log-file <path>    Also append timestamped session logs to a file (mode 0600)
+  --allow-sleep        Let this machine sleep while agents work (by default it is
+                       kept awake during turns and for 15 minutes after the last)
   --no-browser         Print the approval address instead of opening a browser
   --state-dir <dir>    Keep the sign-in there instead of ~/.coroid/connector
   --version, -V        Print the connector version
@@ -320,6 +324,20 @@ async function runConnector(
   process.on('SIGINT', onSigInt);
   process.on('SIGTERM', onSigTerm);
 
+  // A machine that sleeps loses its turns, and their roles go on on the profile's cloud model.
+  const keepAwake = new KeepAwake(
+    parsed.allowSleep ? null : platformInhibitor(),
+    {
+      onChange: awake =>
+        ui.log(
+          'info',
+          awake
+            ? 'Keeping this machine awake while agents work.'
+            : 'No agent has worked for 15 minutes: this machine may sleep again.'
+        ),
+    }
+  );
+
   try {
     ui.start();
     ui.log(
@@ -357,6 +375,130 @@ async function runConnector(
       };
     };
 
+    const work = async (turn: ConnectorTurn): Promise<void> => {
+      const turnDeadline = Date.now() + turn.timeLimitSeconds * 1000;
+      let sequence = 0;
+      const report = (
+        events: ConnectorTurnEvent[]
+      ): Promise<ConnectorTurnDirective> =>
+        reportTurn(api, session, turn.id, events, {
+          sequence: ++sequence,
+          signal: events.some(event => event.type === 'failed')
+            ? undefined
+            : forceCancelTurns.signal,
+          retryUntil: turnDeadline,
+        });
+      const profile = agentProfiles(homedir()).find(
+        known => known.id === turn.agent
+      );
+      if (!profile) {
+        ui.log(
+          'error',
+          `Received turn ${turn.id} for unknown agent "${turn.agent}".`
+        );
+        await report([
+          {
+            type: 'failed',
+            reason: 'This connector has no profile for that agent',
+          },
+        ]);
+        return;
+      }
+      const active = state.startTurn({
+        id: turn.id,
+        agent: turn.agent,
+        agentName: profile.name,
+        model: turn.model,
+        timeLimitSeconds: turn.timeLimitSeconds,
+        context: turn.context,
+      });
+      const summaryParts = [
+        `[#${active.slot}] ${profile.name}${turn.model ? ` (${turn.model})` : ''}`,
+        turn.context?.role ? `role=${turn.context.role}` : null,
+        turn.context?.projectName
+          ? `project="${turn.context.projectName}"`
+          : null,
+        turn.context?.taskTitle ? `task="${turn.context.taskTitle}"` : null,
+        turn.context?.requestedBy
+          ? `requested by ${turn.context.requestedBy}`
+          : null,
+      ].filter(Boolean);
+      ui.log('work', `Started ${summaryParts.join(' · ')}`);
+
+      const outcome = await runTurn({
+        api,
+        turn,
+        profile,
+        report,
+        signal: forceCancelTurns.signal,
+        observer: {
+          onActivity: activity => state.setTurnActivity(turn.id, activity),
+          onToolCall: (tool, allowed) => {
+            state.recordTurnToolCall(turn.id, tool, allowed);
+            ui.log(
+              allowed ? 'tool' : 'perm',
+              `[#${active.slot}] ${profile.name} ${allowed ? 'called' : 'blocked'} tool: ${tool}`,
+              allowed
+            );
+          },
+          onPermission: (tool, allowed) => {
+            ui.log(
+              'perm',
+              `[#${active.slot}] Permission ${allowed ? 'ALLOWED (once)' : 'DENIED (once)'}: ${tool}`,
+              allowed
+            );
+          },
+          onUsage: usage => {
+            state.updateTurnUsage(turn.id, usage);
+            ui.log(
+              'debug',
+              `[#${active.slot}] Tokens: ↑${formatTokens(usage.inputTokens)} ↓${formatTokens(usage.outputTokens)}`,
+              true
+            );
+          },
+          onMessage: text => {
+            const first = text.split('\n')[0]?.trim().slice(0, 140) ?? '';
+            if (first)
+              ui.log(
+                'debug',
+                `[#${active.slot}] ${profile.name}: ${first}`,
+                true
+              );
+          },
+          onStderr: line => {
+            ui.log(
+              'debug',
+              `[#${active.slot}] ${profile.name} stderr: ${line.slice(0, 180)}`,
+              true
+            );
+          },
+        },
+      }).catch((error: unknown) => {
+        ui.log(
+          'error',
+          `[#${active.slot}] ${profile.name}: ${error instanceof Error ? error.message : String(error)}`
+        );
+        return 'failed' as const;
+      });
+      const done = state.finishTurn(turn.id, outcome);
+      const duration = done ? formatDuration(done.durationMs) : '0s';
+      const tokText =
+        done && (done.inputTokens > 0 || done.outputTokens > 0)
+          ? ` · tokens ↑${formatTokens(done.inputTokens)} ↓${formatTokens(done.outputTokens)}`
+          : '';
+      const toolText = done ? ` · ${done.toolCalls} tool call(s)` : '';
+      const message = {
+        ended: `finished in ${duration}${toolText}${tokText}.`,
+        lost: `lost contact with CoRoid. The local turn ended after ${duration}${toolText}.`,
+        failed: `did not finish its turn (${duration}).`,
+        unconfirmed: `ended its session after ${duration}. The server did not report the outcome.`,
+      }[outcome];
+      ui.log(
+        outcome === 'ended' ? 'work' : 'warn',
+        `[#${active.slot}] ${profile.name} ${message}`
+      );
+    };
+
     const ended = await stayConnected({
       api,
       session,
@@ -388,127 +530,12 @@ async function runConnector(
         );
       },
       work: async turn => {
-        const turnDeadline = Date.now() + turn.timeLimitSeconds * 1000;
-        let sequence = 0;
-        const report = (
-          events: ConnectorTurnEvent[]
-        ): Promise<ConnectorTurnDirective> =>
-          reportTurn(api, session, turn.id, events, {
-            sequence: ++sequence,
-            signal: events.some(event => event.type === 'failed')
-              ? undefined
-              : forceCancelTurns.signal,
-            retryUntil: turnDeadline,
-          });
-        const profile = agentProfiles(homedir()).find(
-          known => known.id === turn.agent
-        );
-        if (!profile) {
-          ui.log(
-            'error',
-            `Received turn ${turn.id} for unknown agent "${turn.agent}".`
-          );
-          await report([
-            {
-              type: 'failed',
-              reason: 'This connector has no profile for that agent',
-            },
-          ]);
-          return;
+        const awake = keepAwake.hold();
+        try {
+          await work(turn);
+        } finally {
+          awake();
         }
-        const active = state.startTurn({
-          id: turn.id,
-          agent: turn.agent,
-          agentName: profile.name,
-          model: turn.model,
-          timeLimitSeconds: turn.timeLimitSeconds,
-          context: turn.context,
-        });
-        const summaryParts = [
-          `[#${active.slot}] ${profile.name}${turn.model ? ` (${turn.model})` : ''}`,
-          turn.context?.role ? `role=${turn.context.role}` : null,
-          turn.context?.projectName
-            ? `project="${turn.context.projectName}"`
-            : null,
-          turn.context?.taskTitle ? `task="${turn.context.taskTitle}"` : null,
-          turn.context?.requestedBy
-            ? `requested by ${turn.context.requestedBy}`
-            : null,
-        ].filter(Boolean);
-        ui.log('work', `Started ${summaryParts.join(' · ')}`);
-
-        const outcome = await runTurn({
-          api,
-          turn,
-          profile,
-          report,
-          signal: forceCancelTurns.signal,
-          observer: {
-            onActivity: activity => state.setTurnActivity(turn.id, activity),
-            onToolCall: (tool, allowed) => {
-              state.recordTurnToolCall(turn.id, tool, allowed);
-              ui.log(
-                allowed ? 'tool' : 'perm',
-                `[#${active.slot}] ${profile.name} ${allowed ? 'called' : 'blocked'} tool: ${tool}`,
-                allowed
-              );
-            },
-            onPermission: (tool, allowed) => {
-              ui.log(
-                'perm',
-                `[#${active.slot}] Permission ${allowed ? 'ALLOWED (once)' : 'DENIED (once)'}: ${tool}`,
-                allowed
-              );
-            },
-            onUsage: usage => {
-              state.updateTurnUsage(turn.id, usage);
-              ui.log(
-                'debug',
-                `[#${active.slot}] Tokens: ↑${formatTokens(usage.inputTokens)} ↓${formatTokens(usage.outputTokens)}`,
-                true
-              );
-            },
-            onMessage: text => {
-              const first = text.split('\n')[0]?.trim().slice(0, 140) ?? '';
-              if (first)
-                ui.log(
-                  'debug',
-                  `[#${active.slot}] ${profile.name}: ${first}`,
-                  true
-                );
-            },
-            onStderr: line => {
-              ui.log(
-                'debug',
-                `[#${active.slot}] ${profile.name} stderr: ${line.slice(0, 180)}`,
-                true
-              );
-            },
-          },
-        }).catch((error: unknown) => {
-          ui.log(
-            'error',
-            `[#${active.slot}] ${profile.name}: ${error instanceof Error ? error.message : String(error)}`
-          );
-          return 'failed' as const;
-        });
-        const done = state.finishTurn(turn.id, outcome);
-        const duration = done ? formatDuration(done.durationMs) : '0s';
-        const tokText =
-          done && (done.inputTokens > 0 || done.outputTokens > 0)
-            ? ` · tokens ↑${formatTokens(done.inputTokens)} ↓${formatTokens(done.outputTokens)}`
-            : '';
-        const toolText = done ? ` · ${done.toolCalls} tool call(s)` : '';
-        const message = {
-          ended: `finished in ${duration}${toolText}${tokText}.`,
-          lost: `lost contact with CoRoid. The local turn ended after ${duration}${toolText}.`,
-          failed: `did not finish its turn (${duration}).`,
-          unconfirmed: `ended its session after ${duration}. The server did not report the outcome.`,
-        }[outcome];
-        ui.log(
-          outcome === 'ended' ? 'work' : 'warn',
-          `[#${active.slot}] ${profile.name} ${message}`
-        );
       },
       sleep,
       say: line => {
@@ -529,6 +556,7 @@ async function runConnector(
     );
     return 0;
   } finally {
+    keepAwake.stop();
     process.off('SIGINT', onSigInt);
     process.off('SIGTERM', onSigTerm);
     ui.stop();

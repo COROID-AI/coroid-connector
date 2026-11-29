@@ -11,7 +11,9 @@ import { parseCliArgs } from './cli-args.js';
  *    consumes the next flag as its value;
  * P4 invalid `--concurrency` (0, 99, NaN) is silently accepted;
  * P5 `--verbose` / `-v`, `--plain`, `--json`, `--log-file`, `doctor`, `check`
- *    are not parsed cleanly.
+ *    are not parsed cleanly;
+ * P6 the machine is let sleep under a running turn without `--allow-sleep`,
+ *    or kept awake although the person asked for `--allow-sleep`.
  */
 describe('parsing connector CLI arguments', () => {
   it('P1, P2: recognizes subcommands even after flags and supports --flag=value', () => {
@@ -74,5 +76,12 @@ describe('parsing connector CLI arguments', () => {
     expect(run.plain).toBe(true);
     expect(run.browser).toBe(false);
     expect(run.logFile).toBe('/tmp/c.log');
+  });
+
+  it('P6: keeps the machine awake during turns unless --allow-sleep is given', () => {
+    const awake = parseCliArgs([]);
+    expect(awake.ok && awake.allowSleep).toBe(false);
+    const sleepy = parseCliArgs(['run', '--allow-sleep']);
+    expect(sleepy.ok && sleepy.allowSleep).toBe(true);
   });
 });
