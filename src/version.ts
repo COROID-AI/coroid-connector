@@ -1,2 +1,2 @@
 /** The connector's version, as it reports it to CoRoid. Kept equal to package.json by a test. */
-export const VERSION = '0.7.2';
+export const VERSION = '0.8.0';

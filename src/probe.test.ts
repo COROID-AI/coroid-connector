@@ -114,7 +114,8 @@ describe('what the connector finds out about an agent', () => {
       const parent = jest.replaceProperty(process, 'env', {
         ...process.env,
         [override]: 'alternate-engine',
-        STAND_IN_UNRELATED: 'keep',
+        TZ: 'UTC',
+        STAND_IN_UNRELATED: 'scrub-me',
       });
       try {
         await probeAgent({
@@ -126,7 +127,8 @@ describe('what the connector finds out about an agent', () => {
           const [override, record, standIn] = process.argv.slice(1);
           require('node:fs').writeFileSync(record, JSON.stringify({
             hasOverride: Object.hasOwn(process.env, override),
-            unrelated: process.env.STAND_IN_UNRELATED,
+            hasUnrelated: Object.hasOwn(process.env, 'STAND_IN_UNRELATED'),
+            tz: process.env.TZ,
           }));
           import(require('node:url').pathToFileURL(standIn).href);
         `,
@@ -137,7 +139,8 @@ describe('what the connector finds out about an agent', () => {
         });
         expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({
           hasOverride: false,
-          unrelated: 'keep',
+          hasUnrelated: false,
+          tz: 'UTC',
         });
         expect(process.env[override]).toBe('alternate-engine');
       } finally {

@@ -117,10 +117,42 @@ packages the release's lockfile names (`src/adapters/<agent>/package-lock.json`,
 every package pinned by version and SHA-512) with `npm ci --ignore-scripts`.
 Nothing is downloaded when the connector runs.
 
-After upgrading to 0.7.2, run `coroid-connector add codex` or
-`coroid-connector add claude` for each agent you use, then restart the
+After upgrading from a version before 0.7.2, run `coroid-connector add codex`
+or `coroid-connector add claude` for each agent you use, then restart the
 connector. This release uses Codex ACP 2.12.1 and Claude ACP 0.113.0.
 The Claude adapter requires Node 22 or newer.
+
+### Your organization's own CoRoid
+
+If your organization runs its own CoRoid, start the connector with its
+address. Your CoRoid shows the command under **Settings → Connections → Your
+machines**:
+
+```sh
+coroid-connector --api https://api.coroid.example.com
+```
+
+The connector keeps that address once you are signed in there. `status`,
+`doctor`, `logout`, and later starts without `--api` use it. Another `--api`
+replaces it (`--api https://api.coroid.ai` returns to CoRoid's cloud). An
+organization can also set `COROID_API` on its machines. That variable is
+used when no `--api` is given, and is never kept.
+
+Before it signs in, the connector checks that the address is a CoRoid that
+takes it, and says what is wrong if not:
+
+- the address is not CoRoid's API (a portal's, for example);
+- CoRoid names another address for itself;
+- local agents are not turned on there.
+
+It also says what to do when it gets no answer:
+
+- a certificate this machine does not trust: set `NODE_EXTRA_CA_CERTS` to your
+  organization's certificate authority file;
+- a name that is not found;
+- a network that needs a proxy: set `HTTPS_PROXY` and `NODE_USE_ENV_PROXY=1`.
+
+`coroid-connector doctor` shows the same check, and where the address came from.
 
 ## Verify a release
 
@@ -149,7 +181,8 @@ shasum -a 256 dist/coroid-connector.mjs
 It does:
 
 - sign in with OAuth 2.1 and PKCE in your browser, for one scope
-  (`connector.turns`) at `https://api.coroid.ai/connector`. The access token
+  (`connector.turns`) at your CoRoid's `/connector` (`https://api.coroid.ai/connector`
+  in CoRoid's cloud). The access token
   lasts 15 minutes; the refresh token 30 days and is replaced at every use.
   Disconnecting the machine in CoRoid revokes them. They are kept in the
   macOS keychain, or the Secret Service of a Linux desktop session; only where
@@ -200,8 +233,9 @@ storage depends on the agent:
 | Antigravity | Its session in its own database under `~/.gemini/antigravity-cli` |
 
 The connector's own state is in `~/.coroid/connector` (readable only by you):
-the sign-in (its tokens in the credential store, where there is one) and the
-added adapters.
+the sign-in (its tokens in the credential store, where there is one), the
+CoRoid address it was last started with (`server.json`), and the added
+adapters.
 
 ## Security
 

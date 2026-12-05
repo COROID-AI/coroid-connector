@@ -11,6 +11,7 @@ import {
 import { setTimeout as sleep } from 'node:timers/promises';
 import { SignedOut } from './session.js';
 import { isAllowedTurnToolsUrl } from './turn.js';
+import { failureInWords } from './server.js';
 
 /** How many turns run at once on one machine by default (Phase 5e, E6): the Developer's explorers run beside it. */
 export const TURNS_AT_ONCE = 4;
@@ -308,10 +309,7 @@ export async function stayConnected(options: {
         ended = 'signed_out';
         break;
       }
-      answer = {
-        kind: 'failed',
-        reason: error instanceof Error ? error.message : String(error),
-      };
+      answer = { kind: 'failed', reason: failureInWords(error, options.api) };
     }
 
     if (options.signal.aborted) break;

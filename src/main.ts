@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { homedir, hostname } from 'node:os';
+import { join } from 'node:path';
 import type {
   ConnectorDescription,
   ConnectorTurn,
@@ -30,6 +31,15 @@ import { KeepAwake, platformInhibitor } from './keep-awake.js';
 import { holdLock } from './lock.js';
 import { probeAgent } from './probe.js';
 import { platformSecretStore } from './secret-store.js';
+import {
+  DEFAULT_API,
+  checkCoroidAt,
+  chooseApi,
+  readSavedApi,
+  saveApi,
+  savedApiFile,
+  type ApiSource,
+} from './server.js';
 import { Session } from './session.js';
 import { signIn } from './sign-in.js';
 import { SignInStore, storeFileFor, storeFileIn } from './store.js';
@@ -58,7 +68,10 @@ Usage:
       Forgets this machine's sign-in and revokes its token.
 
 Options:
-  --api <address>      CoRoid API address (default: https://api.coroid.ai)
+  --api <address>      Your CoRoid's API address, as CoRoid shows it under
+                       Settings → Connections → Your machines. Kept once you
+                       are signed in there. Without it: COROID_API, else the
+                       address kept, else ${DEFAULT_API}
   --name <name>        Machine name shown in CoRoid (default: hostname)
   --concurrency <1-8>  Maximum parallel turns on this machine (default: 4)
   --verbose, -v        Start with verbose logging (polls, tools, permissions, stderr)
@@ -83,17 +96,6 @@ Interactive TUI controls (while running):
 const say = (line: string): void => {
   process.stdout.write(`${line}\n`);
 };
-
-/** CoRoid's address: https, or a developer's own machine over http. */
-function apiAddress(given: string | undefined): string | null {
-  const address = given ?? 'https://api.coroid.ai';
-  if (!URL.canParse(address)) return null;
-  const url = new URL(address);
-  const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
-  return url.protocol === 'https:' || (url.protocol === 'http:' && local)
-    ? url.origin
-    : null;
-}
 
 function openInBrowser(url: string, start: boolean): void {
   const commandSpec = browserOpenCommand(url);
@@ -171,12 +173,20 @@ const sleep = (seconds: number, signal: AbortSignal): Promise<void> =>
     signal.addEventListener('abort', done);
   });
 
+/** Which CoRoid this run is for, and where it keeps that for the runs that name none. */
+interface ChosenCoroid {
+  api: string;
+  from: ApiSource;
+  savedIn: string;
+}
+
 async function runConnector(
-  api: string,
+  coroid: ChosenCoroid,
   name: string,
   file: string,
   parsed: ParsedCliArgs
 ): Promise<number> {
+  const { api } = coroid;
   const store = new SignInStore(
     file,
     api,
@@ -189,6 +199,12 @@ async function runConnector(
   );
   const existing = store.read();
   if (!existing) {
+    // Before a sign-in there: is it a CoRoid that takes this connector? A run already signed in does not wait on it.
+    const there = await checkCoroidAt(api);
+    if (!there.ok) {
+      say(there.reason);
+      return 1;
+    }
     store.write(
       await signIn({
         api,
@@ -196,6 +212,10 @@ async function runConnector(
         open: url => openInBrowser(url, parsed.browser),
       })
     );
+  }
+  // Signed in at the address --api named: the runs that name none come here too.
+  if (coroid.from === 'flag' && readSavedApi(coroid.savedIn) !== api) {
+    saveApi(coroid.savedIn, api);
   }
   const state = new ConnectorState({
     version: VERSION,
@@ -608,14 +628,6 @@ export async function main(args: string[]): Promise<number> {
     say(VERSION);
     return 0;
   }
-  const api = apiAddress(parsed.api);
-  if (!api) {
-    say('--api must be CoRoid’s address, for example https://api.coroid.ai');
-    return 2;
-  }
-  const name =
-    (parsed.name ?? hostname().replace(/\.local$/, '')).trim().slice(0, 100) ||
-    'This machine';
   if (parsed.command === 'add') {
     if (!isAddableAgent(parsed.agentArg)) {
       say(
@@ -625,6 +637,22 @@ export async function main(args: string[]): Promise<number> {
     }
     return (await addAgent(parsed.agentArg, { home: homedir(), say })) ? 0 : 1;
   }
+  const savedIn = savedApiFile(
+    parsed.stateDir ?? join(homedir(), '.coroid', 'connector')
+  );
+  const chosen = chooseApi({
+    flag: parsed.api,
+    environment: process.env.COROID_API,
+    saved: readSavedApi(savedIn),
+  });
+  if ('refused' in chosen) {
+    say(chosen.refused);
+    return 2;
+  }
+  const { api } = chosen;
+  const name =
+    (parsed.name ?? hostname().replace(/\.local$/, '')).trim().slice(0, 100) ||
+    'This machine';
   const file = parsed.stateDir
     ? storeFileIn(parsed.stateDir, api)
     : storeFileFor(homedir(), api);
@@ -633,7 +661,7 @@ export async function main(args: string[]): Promise<number> {
     parsed.command === 'status' ||
     parsed.command === 'check'
   ) {
-    const report = await runDoctor({ api, file });
+    const report = await runDoctor({ api, apiFrom: chosen.from, file });
     if (parsed.json) {
       say(JSON.stringify(report, null, 2));
       return parsed.command === 'doctor' && !report.apiReachable ? 1 : 0;
@@ -667,7 +695,7 @@ export async function main(args: string[]): Promise<number> {
   try {
     return parsed.command === 'logout'
       ? await logout(api, file)
-      : await runConnector(api, name, file, parsed);
+      : await runConnector({ ...chosen, savedIn }, name, file, parsed);
   } finally {
     lock.release();
   }

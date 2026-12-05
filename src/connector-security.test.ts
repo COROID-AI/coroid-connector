@@ -21,6 +21,7 @@
 import { join } from 'node:path';
 import type { AgentProfile } from './agent-profiles.js';
 import { isCallToServer } from './permission.js';
+import { scrubbedAgentEnv } from './acp.js';
 import { browserOpenCommand } from './browser-open.js';
 import {
   authorizeUrl,
@@ -335,6 +336,47 @@ describe('Connector security hardening', () => {
           type: 'failed',
         }),
       ]);
+    });
+  });
+
+  describe('S6: scrubbedAgentEnv strips developer secrets (Plan 69 Phase 4)', () => {
+    it('keeps allowlisted OS/proxy variables and explicit overrides while stripping shell secrets', () => {
+      const env = scrubbedAgentEnv(
+        {
+          PATH: '/usr/bin:/bin',
+          HOME: '/Users/dev',
+          LC_ALL: 'en_US.UTF-8',
+          HTTPS_PROXY: 'http://proxy.internal:8080',
+          AWS_SECRET_ACCESS_KEY: 'super-secret-aws-key',
+          AWS_SESSION_TOKEN: 'secret-token',
+          GITHUB_TOKEN: 'ghp_secret',
+          GH_TOKEN: 'ghp_other',
+          SSH_AUTH_SOCK: '/tmp/ssh-agent.sock',
+          NPM_TOKEN: 'npm_secret',
+          DATABASE_URL: 'postgres://user:pass@host/db',
+          ANTHROPIC_API_KEY: 'sk-ant-secret',
+          OPENAI_API_KEY: 'sk-proj-secret',
+        },
+        {
+          MCP_TOOL_TIMEOUT: '1920000',
+          HTTPS_PROXY: undefined,
+        }
+      );
+
+      expect(env.PATH).toBe('/usr/bin:/bin');
+      expect(env.HOME).toBe('/Users/dev');
+      expect(env.LC_ALL).toBe('en_US.UTF-8');
+      expect(env.MCP_TOOL_TIMEOUT).toBe('1920000');
+      expect(env.HTTPS_PROXY).toBeUndefined();
+      expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(env.AWS_SESSION_TOKEN).toBeUndefined();
+      expect(env.GITHUB_TOKEN).toBeUndefined();
+      expect(env.GH_TOKEN).toBeUndefined();
+      expect(env.SSH_AUTH_SOCK).toBeUndefined();
+      expect(env.NPM_TOKEN).toBeUndefined();
+      expect(env.DATABASE_URL).toBeUndefined();
+      expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(env.OPENAI_API_KEY).toBeUndefined();
     });
   });
 });

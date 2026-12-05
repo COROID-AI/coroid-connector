@@ -60,6 +60,93 @@ export function requireHttpTools(
   throw new AcpFailure(`${profile.name} cannot use an MCP server over HTTP`);
 }
 
+const SAFE_AGENT_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TERM',
+  'COLORTERM',
+  'NO_COLOR',
+  'FORCE_COLOR',
+  'LANG',
+  'TZ',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'PWD',
+  'SHLVL',
+  'EDITOR',
+  'VISUAL',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+  'NODE_USE_ENV_PROXY',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'GIT_SSL_CAINFO',
+  'CURL_CA_BUNDLE',
+  'REQUESTS_CA_BUNDLE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'USERPROFILE',
+  'SYSTEMROOT',
+  'SystemRoot',
+  'COMSPEC',
+  'ComSpec',
+  'PATHEXT',
+  'WINDIR',
+  'PROGRAMDATA',
+  'PROGRAMFILES',
+  'ProgramFiles',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'OS',
+  'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_STATE_HOME',
+  'XDG_RUNTIME_DIR',
+  'DISPLAY',
+  'WAYLAND_DISPLAY',
+  'DBUS_SESSION_BUS_ADDRESS',
+]);
+
+/**
+ * Plan 69 Phase 4: builds a scrubbed environment for local ACP agents so
+ * developer shell secrets (`AWS_*`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`, etc.)
+ * are never inherited by the spawned agent process. Explicit `overrides`
+ * from an agent profile still apply (with `undefined` omitting a key).
+ */
+export function scrubbedAgentEnv(
+  inherited: Record<string, string | undefined> = process.env,
+  overrides?: Record<string, string | undefined>
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(inherited)) {
+    if (
+      typeof value === 'string' &&
+      (SAFE_AGENT_ENV_KEYS.has(key) || key.startsWith('LC_'))
+    ) {
+      env[key] = value;
+    }
+  }
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+  }
+  return env;
+}
+
 /**
  * Starts a coding agent that speaks the Agent Client Protocol over its
  * standard input and output (JSON-RPC, one message per line). This client
@@ -78,7 +165,7 @@ export function startAgent(
   const [executable, ...args] = command;
   const child = spawn(executable, args, {
     cwd: options.cwd,
-    env: { ...process.env, ...options.env },
+    env: scrubbedAgentEnv(process.env, options.env),
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const waiting = new Map<

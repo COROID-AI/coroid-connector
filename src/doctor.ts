@@ -6,6 +6,7 @@ import { formatDuration, formatTimestamp } from './connector-state.js';
 import { lockStatus } from './lock.js';
 import { probeAgent } from './probe.js';
 import { platformSecretStore } from './secret-store.js';
+import { checkCoroidAt, type ApiSource } from './server.js';
 import { SignInStore } from './store.js';
 import { VERSION } from './version.js';
 
@@ -24,6 +25,9 @@ export interface DoctorReport {
   platform: string;
   arch: string;
   api: string;
+  /** Where the address came from: `--api`, `COROID_API`, the address this machine kept, or none. */
+  apiFrom: ApiSource;
+  /** True when the address is a CoRoid that takes this connector and names this address. */
   apiReachable: boolean;
   apiLatencyMs: number | null;
   apiDetail: string | null;
@@ -62,42 +66,16 @@ export function agentHint(
   return report.detail;
 }
 
-async function checkApiReachability(api: string): Promise<{
-  reachable: boolean;
-  latencyMs: number | null;
-  detail: string | null;
-}> {
-  const started = Date.now();
-  for (const path of ['/.well-known/oauth-authorization-server', '/health']) {
-    try {
-      const response = await fetch(`${api}${path}`, {
-        method: 'GET',
-        signal: AbortSignal.timeout(5_000),
-      });
-      const latencyMs = Date.now() - started;
-      if (response.ok || response.status < 500) {
-        return {
-          reachable: true,
-          latencyMs,
-          detail: `HTTP ${response.status}`,
-        };
-      }
-      return { reachable: false, latencyMs, detail: `HTTP ${response.status}` };
-    } catch (error) {
-      if (path === '/health') {
-        return {
-          reachable: false,
-          latencyMs: null,
-          detail: error instanceof Error ? error.message : String(error),
-        };
-      }
-    }
-  }
-  return { reachable: false, latencyMs: null, detail: 'unreachable' };
-}
+const API_FROM: Record<ApiSource, string> = {
+  flag: '--api',
+  environment: 'COROID_API',
+  saved: 'kept from an earlier --api',
+  default: 'CoRoid’s cloud',
+};
 
 export async function runDoctor(options: {
   api: string;
+  apiFrom: ApiSource;
   file: string;
   home?: string;
 }): Promise<DoctorReport> {
@@ -113,7 +91,7 @@ export async function runDoctor(options: {
   const lock = lockStatus(`${options.file}.lock`);
 
   const [apiCheck, probed] = await Promise.all([
-    checkApiReachability(options.api),
+    checkCoroidAt(options.api),
     Promise.all(
       profiles.map(async profile => {
         const report = await probeAgent(profile);
@@ -141,9 +119,10 @@ export async function runDoctor(options: {
     platform: process.platform,
     arch: process.arch,
     api: options.api,
-    apiReachable: apiCheck.reachable,
+    apiFrom: options.apiFrom,
+    apiReachable: apiCheck.ok,
     apiLatencyMs: apiCheck.latencyMs,
-    apiDetail: apiCheck.detail,
+    apiDetail: apiCheck.ok ? null : apiCheck.reason,
     credentialStore: store.where(),
     signedIn: signedIn !== null,
     accessTokenExpiresInMs: signedIn
@@ -165,11 +144,10 @@ export function formatDoctorReport(report: DoctorReport): string {
     `  Runtime      : Node ${report.nodeVersion} (${report.platform}/${report.arch})`
   );
   lines.push(
-    `  API endpoint : ${ok(report.apiReachable)} ${report.api}` +
-      (report.apiLatencyMs !== null
-        ? ` (${report.apiLatencyMs}ms, ${report.apiDetail ?? 'ok'})`
-        : ` (${report.apiDetail ?? 'unreachable'})`)
+    `  API endpoint : ${ok(report.apiReachable)} ${report.api} (${API_FROM[report.apiFrom]}` +
+      (report.apiLatencyMs !== null ? `, ${report.apiLatencyMs}ms)` : ')')
   );
+  if (report.apiDetail) lines.push(`                 ${report.apiDetail}`);
   const authSummary = report.signedIn
     ? `signed in (${report.credentialStore}` +
       (report.accessTokenExpiresInMs !== null &&
