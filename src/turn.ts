@@ -1,5 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { CONNECTOR_REPORT_EVENT_LIMIT } from './protocol/local-agents.js';
+import {
+  CONNECTOR_REPORT_EVENT_LIMIT,
+  parseConnectorPlanEntries,
+} from './protocol/local-agents.js';
 import type {
   ConnectorTurn,
   ConnectorTurnDirective,
@@ -262,6 +265,22 @@ export async function runTurn(input: {
     { name: string | null; title: string | null; rawInput: unknown }
   >();
 
+  // Plan 67g: the agent's plan as last reported, so an unchanged one is not reported again.
+  let lastPlan: string | null = null;
+  const reportPlan = (entries: unknown[]): void => {
+    endMessage();
+    const plan = parseConnectorPlanEntries(
+      entries.map(entry =>
+        isRecord(entry) ? { title: entry.content, state: entry.status } : entry
+      )
+    );
+    const seen = JSON.stringify(plan);
+    if (seen === lastPlan) return;
+    lastPlan = seen;
+    unsent.push({ type: 'plan', entries: plan });
+    observer?.onActivity?.('Planning…');
+  };
+
   let sessionId: string | null = null;
   const listener: AcpListener = {
     notified: (method, params) => {
@@ -301,6 +320,10 @@ export async function runTurn(input: {
       ) {
         if (typeof update.toolCallId === 'string')
           reported.delete(update.toolCallId);
+      } else if (update.sessionUpdate === 'plan') {
+        // Only to a CoRoid that asks: an older one refuses an event it does not know.
+        if (turn.reportPlan && Array.isArray(update.entries))
+          reportPlan(update.entries);
       } else if (
         update.sessionUpdate === 'usage_update' ||
         update.sessionUpdate === 'usage' ||

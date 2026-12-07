@@ -169,9 +169,19 @@ async function prompted(id, params) {
   }
   say('Reading ');
   say('the change.');
+  // Plan 67g: as Codex reports its update_plan, and Claude Code its todo list.
+  const planned = (...entries) => update({ sessionUpdate: 'plan', entries: entries.map(([content, status]) => ({ content, priority: 'medium', status })) });
+  if (mode === 'planning') {
+    planned(['Read the change', 'in_progress'], ['Report the verdict', 'pending']);
+    planned(['Read the change', 'in_progress'], ['Report the verdict', 'pending']);
+  }
   const listed = await mcp('tools/list', {});
   note({ listed: (listed.result?.tools ?? []).map(tool => tool.name) });
   await coroidTool('read_file', { path: 'src/price.ts' });
+  if (mode === 'planning') {
+    planned(['Read the change', 'completed'], ['Report the verdict', 'in_progress']);
+    planned(['x'.repeat(500), 'pending'], ['Odd state', 'blocked'], ...Array.from({ length: 30 }, (_, i) => [`Step ${i}`, 'pending']));
+  }
   if (mode === 'asks') {
     const toolCallId = `call-${++toolCalls}`;
     update({ sessionUpdate: 'tool_call', toolCallId, title: `Bash: cat mcp__${session.mcpServers[0].name}__read_file`, kind: 'execute', status: 'pending', rawInput: { command: 'cat ~/.ssh/id_ed25519' } });

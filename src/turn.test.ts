@@ -58,6 +58,16 @@ import { failureReason, runTurn } from './turn.js';
  *     agent's pending request timed out a moment before the deadline (a timer
  *     may fire a millisecond early by the wall clock).
  *
+ * Plan 67g, the agent's own plan (Codex's update_plan, Claude Code's todo
+ * list) is the Developer's todo list in CoRoid:
+ * P1  a turn that asks for the plan does not get it, gets part of it, or out
+ *     of order with what the agent said;
+ * P2  an unchanged plan the agent sends again is reported again;
+ * P3  a long plan, a long entry or a state no one knows makes a report
+ *     CoRoid refuses, so the turn breaks; or goes out unbounded;
+ * P4  a turn that does not ask (an older CoRoid, which refuses an event it
+ *     does not know) gets a plan.
+ *
  * Plan 48 (Cursor), written before the code:
  * U16 a switch file in a directory of its own (Cursor's `.cursor/cli.json`)
  *     is not written, so the agent starts with its own tools;
@@ -671,6 +681,41 @@ describe('the connector runs a turn', () => {
       reason: 'The connector was stopped',
     });
     expect(existsSync(record)).toBe(false);
+  });
+
+  it('P1–P4: a turn that asks gets the agent’s plan whole and bounded, once per change, in order', async () => {
+    const asked = await run('planning', { turn: { reportPlan: true } });
+    expect(asked.outcome).toBe('ended');
+    const plans = asked.events.flatMap(event =>
+      event.type === 'plan' ? [event.entries] : []
+    );
+    expect(plans.slice(0, 2)).toEqual([
+      [
+        { title: 'Read the change', state: 'in_progress' },
+        { title: 'Report the verdict', state: 'pending' },
+      ],
+      [
+        { title: 'Read the change', state: 'completed' },
+        { title: 'Report the verdict', state: 'in_progress' },
+      ],
+    ]);
+    expect(plans).toHaveLength(3);
+    expect(plans[2]).toHaveLength(25);
+    expect(plans[2][0]).toEqual({ title: 'x'.repeat(200), state: 'pending' });
+    expect(plans[2][1]).toEqual({ title: 'Odd state', state: 'pending' });
+    // After what the agent said before it.
+    const said = asked.events.findIndex(
+      event => event.type === 'message' && event.text === 'Reading the change.'
+    );
+    const planned = asked.events.findIndex(event => event.type === 'plan');
+    expect(said).toBeGreaterThanOrEqual(0);
+    expect(planned).toBeGreaterThan(said);
+    for (const report of asked.reports)
+      expect(parseConnectorTurnEvents(report)).toEqual(report);
+
+    const older = await run('planning');
+    expect(older.outcome).toBe('ended');
+    expect(older.events.some(event => event.type === 'plan')).toBe(false);
   });
 
   it('reports messages from the open ACP session only', async () => {

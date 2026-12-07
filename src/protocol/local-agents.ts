@@ -154,6 +154,11 @@ export interface ConnectorTurn {
   model: string | null;
   /** Optional display metadata: role, task title, project, requester. Absent on older servers. */
   context?: ConnectorTurnContext | null;
+  /**
+   * Plan 67g: report the agent's own plan (its todo list) as `plan` events. Only a CoRoid that reads them asks;
+   * a connector sends none to one that does not, which would refuse the whole report.
+   */
+  reportPlan?: true;
 }
 
 /** The answer to a request for work: a turn when one is waiting for this machine. */
@@ -162,10 +167,26 @@ export interface ConnectorPollResponse {
   pollAfterSeconds: number;
 }
 
+/** Plan 67g: at most this many entries of an agent's plan are reported, each title at most this long. */
+export const CONNECTOR_PLAN_ENTRY_LIMIT = 25;
+export const CONNECTOR_PLAN_TITLE_LIMIT = 200;
+export const CONNECTOR_PLAN_STATES = [
+  'pending',
+  'in_progress',
+  'completed',
+] as const;
+/** One entry of the agent's own plan, as ACP reports it (`content` is its title). */
+export interface ConnectorPlanEntry {
+  title: string;
+  state: (typeof CONNECTOR_PLAN_STATES)[number];
+}
+
 /** What a connector tells CoRoid about a turn while it runs, in order. */
 export type ConnectorTurnEvent =
   /** The agent said something: a whole message, not a fragment. */
   | { type: 'message'; text: string }
+  /** Plan 67g: the agent's whole plan as it stands, each time it changes (only to a turn that asks). */
+  | { type: 'plan'; entries: ConnectorPlanEntry[] }
   /** The tokens the agent says it has used so far in this turn. */
   | { type: 'usage'; inputTokens: number; outputTokens: number }
   /** The agent stopped by itself and waits to be told more. */
@@ -317,14 +338,54 @@ export function parseConnectorTurn(value: unknown): ConnectorTurn | null {
     timeLimitSeconds: limit,
     model,
     context: turnContext(value.context),
+    ...(value.reportPlan === true ? { reportPlan: true as const } : {}),
   };
 }
 
 const MESSAGE_LIMIT = 200_000;
 export const CONNECTOR_REPORT_EVENT_LIMIT = 200;
 
+/** A plan entry's title on one line, without control characters, cut to the limit; null when nothing is left. */
+function planTitle(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const plain = [...value]
+    .filter(character => {
+      const code = character.charCodeAt(0);
+      return code >= 32 && code !== 127;
+    })
+    .join('')
+    .replace(/\s+/g, ' ')
+    .trim();
+  let title = plain.slice(0, CONNECTOR_PLAN_TITLE_LIMIT);
+  // Never half a character: a cut between a surrogate pair drops its first half.
+  if (/[\uD800-\uDBFF]$/.test(title)) title = title.slice(0, -1);
+  return title.trim() || null;
+}
+
+/**
+ * An agent's plan, bounded: entries without a title are left out, a state no one knows reads as pending. The
+ * connector bounds a plan with it before sending, and CoRoid reads it with it again.
+ */
+export function parseConnectorPlanEntries(
+  value: unknown[]
+): ConnectorPlanEntry[] {
+  const entries: ConnectorPlanEntry[] = [];
+  for (const entry of value) {
+    if (entries.length >= CONNECTOR_PLAN_ENTRY_LIMIT) break;
+    if (!isRecord(entry)) continue;
+    const title = planTitle(entry.title);
+    if (!title) continue;
+    const state =
+      CONNECTOR_PLAN_STATES.find(known => known === entry.state) ?? 'pending';
+    entries.push({ title, state });
+  }
+  return entries;
+}
+
 function turnEvent(value: unknown): ConnectorTurnEvent | null {
   if (!isRecord(value)) return null;
+  if (value.type === 'plan' && Array.isArray(value.entries))
+    return { type: 'plan', entries: parseConnectorPlanEntries(value.entries) };
   if (value.type === 'message' && typeof value.text === 'string')
     return { type: 'message', text: value.text.slice(0, MESSAGE_LIMIT) };
   if (
