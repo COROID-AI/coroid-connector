@@ -62,10 +62,17 @@ export interface TurnUsage {
   outputTokens: number;
 }
 
+/** How a compaction the agent reported (ACP `compaction_update`) ended. */
+export type CompactionResult = 'completed' | 'failed' | 'cancelled';
+const isCompactionResult = (value: string | null): value is CompactionResult =>
+  value === 'completed' || value === 'failed' || value === 'cancelled';
+
 /** Optional live observer for UI telemetry and verbose logging during a turn. */
 export interface TurnObserver {
   onActivity?(activity: string): void;
   onToolCall?(tool: string, allowed: boolean): void;
+  /** The agent finished compacting its context: once per compaction, never as a tool call. */
+  onCompaction?(result: CompactionResult): void;
   onPermission?(tool: string, allowed: boolean): void;
   onUsage?(usage: TurnUsage): void;
   onMessage?(message: string): void;
@@ -320,6 +327,12 @@ export async function runTurn(input: {
       ) {
         if (typeof update.toolCallId === 'string')
           reported.delete(update.toolCallId);
+      } else if (update.sessionUpdate === 'compaction_update') {
+        // The person's to see, never CoRoid's: an older CoRoid refuses an event it does not know.
+        const result = text(update.status);
+        if (result === 'in_progress')
+          observer?.onActivity?.('Compacting context…');
+        else if (isCompactionResult(result)) observer?.onCompaction?.(result);
       } else if (update.sessionUpdate === 'plan') {
         // Only to a CoRoid that asks: an older one refuses an event it does not know.
         if (turn.reportPlan && Array.isArray(update.entries))
@@ -412,6 +425,8 @@ export async function runTurn(input: {
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
+          // So an agent reports its compaction as one, not as a tool call the turn would show as blocked.
+          session: { compaction: {} },
         },
       },
       Math.min(left(), 120_000)

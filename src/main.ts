@@ -461,6 +461,18 @@ async function runConnector(
               allowed
             );
           },
+          onCompaction: result => {
+            ui.log(
+              result === 'failed' ? 'warn' : 'info',
+              `[#${active.slot}] ${profile.name} ${
+                result === 'completed'
+                  ? 'compacted its context'
+                  : result === 'failed'
+                    ? 'could not compact its context'
+                    : 'stopped compacting its context'
+              }`
+            );
+          },
           onPermission: (tool, allowed) => {
             ui.log(
               'perm',

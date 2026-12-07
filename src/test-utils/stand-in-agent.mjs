@@ -17,6 +17,9 @@
  *   --mode slow              never finishes a turn
  *   --mode no-system-prompt  takes no system prompt
  *   --mode no-http           cannot use an MCP server over HTTP
+ *   --mode compacting        compacts its context twice (the second fails), as
+ *                            a compaction update to a client that says it
+ *                            understands them, else as Codex's tool call
  *
  * Its session offers a choice of model when it is started with one:
  *   --models a,b,c           the models, as a session setting beside two others
@@ -58,6 +61,8 @@ const ask = (method, params) =>
   });
 let session = null;
 let toolCalls = 0;
+/** Whether the client said it understands compaction updates (ACP `session.compaction`). */
+let compactionUpdates = false;
 
 const models = flag('many-models')
   ? Array.from({ length: Number(flag('many-models')) }, (_, index) => `provider-${index}/${'m'.repeat(90)}`)
@@ -175,6 +180,19 @@ async function prompted(id, params) {
     planned(['Read the change', 'in_progress'], ['Report the verdict', 'pending']);
     planned(['Read the change', 'in_progress'], ['Report the verdict', 'pending']);
   }
+  if (mode === 'compacting') {
+    note({ compactionUpdates });
+    for (const [compactionId, end] of [['compaction-1', { status: 'completed' }], ['compaction-2', { status: 'failed', error: 'Context too large' }]]) {
+      if (compactionUpdates) {
+        update({ sessionUpdate: 'compaction_update', compactionId, status: 'in_progress' });
+        update({ sessionUpdate: 'compaction_update', compactionId, ...end });
+      } else {
+        // As codex-acp 2.12.1 reports it to a client that does not say it understands compaction.
+        update({ sessionUpdate: 'tool_call', toolCallId: compactionId, title: 'Compact conversation', kind: 'think', status: 'in_progress' });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: compactionId, status: end.status });
+      }
+    }
+  }
   const listed = await mcp('tools/list', {});
   note({ listed: (listed.result?.tools ?? []).map(tool => tool.name) });
   await coroidTool('read_file', { path: 'src/price.ts' });
@@ -208,6 +226,8 @@ createInterface({ input: process.stdin }).on('line', line => {
     return waiting.delete(id);
   }
   if (method === 'initialize') {
+    const compaction = params?.clientCapabilities?.session?.compaction;
+    compactionUpdates = typeof compaction === 'object' && compaction !== null && !Array.isArray(compaction);
     return send({
       id,
       result: {

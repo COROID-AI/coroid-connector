@@ -68,6 +68,17 @@ import { failureReason, runTurn } from './turn.js';
  * P4  a turn that does not ask (an older CoRoid, which refuses an event it
  *     does not know) gets a plan.
  *
+ * Connector 0.9.1, an agent that compacts its context during a turn:
+ * K1  the connector does not say it understands compaction, so the agent
+ *     reports it as a tool call, and the person sees a tool the connector
+ *     blocked (Codex's "Compact conversation", 2026-12-07);
+ * K2  a compaction is counted as a tool call, allowed or blocked, or is not
+ *     shown to the person at all;
+ * K3  a compaction that failed is shown as done;
+ * K4  a compaction is sent to CoRoid, which refuses an event it does not
+ *     know, so the turn breaks;
+ * K5  one compaction, reported as started and then as done, is shown twice.
+ *
  * Plan 48 (Cursor), written before the code:
  * U16 a switch file in a directory of its own (Cursor's `.cursor/cli.json`)
  *     is not written, so the agent starts with its own tools;
@@ -681,6 +692,42 @@ describe('the connector runs a turn', () => {
       reason: 'The connector was stopped',
     });
     expect(existsSync(record)).toBe(false);
+  });
+
+  it('K1–K5: a compaction is shown once as a compaction, never as a tool, and never sent to CoRoid', async () => {
+    const tools: Array<{ tool: string; allowed: boolean }> = [];
+    const compactions: string[] = [];
+    const activities: string[] = [];
+    const reports: ConnectorTurnEvent[][] = [];
+    const outcome = await runTurn({
+      turn: turn(),
+      profile: profile('compacting'),
+      reportEveryMs: 50,
+      observer: {
+        onToolCall: (tool, allowed) => tools.push({ tool, allowed }),
+        onCompaction: result => compactions.push(result),
+        onActivity: activity => activities.push(activity),
+      },
+      report: async events => {
+        reports.push(events);
+        return events.some(event => event.type === 'stopped')
+          ? { action: 'end', outcome: 'done' }
+          : { action: 'continue' };
+      },
+    });
+    expect(outcome).toBe('ended');
+    // K1: the agent was told, so it reported compactions, not tool calls.
+    expect(logged()).toContainEqual({ compactionUpdates: true });
+    // K2, K3, K5: one line for each compaction, failed as failed.
+    expect(compactions).toEqual(['completed', 'failed']);
+    expect(activities).toContain('Compacting context…');
+    expect(tools).toEqual([
+      { tool: expect.stringContaining('read_file'), allowed: true },
+      { tool: expect.stringContaining('report_qa_verdict'), allowed: true },
+    ]);
+    // K4: CoRoid gets only events it knows.
+    for (const report of reports)
+      expect(parseConnectorTurnEvents(report)).toEqual(report);
   });
 
   it('P1–P4: a turn that asks gets the agent’s plan whole and bounded, once per change, in order', async () => {
