@@ -1,4 +1,8 @@
-import { isCallToServer, permissionAnswer } from './permission.js';
+import {
+  isCallToServer,
+  isToolApprovalForServer,
+  permissionAnswer,
+} from './permission.js';
 
 /**
  * Plan 47 Phase 4: during a turn an agent may ask before it uses a tool. The
@@ -24,6 +28,17 @@ import { isCallToServer, permissionAnswer } from './permission.js';
  *    those forms lets through another server or a command;
  * R6 a request is answered "allow always" (or "reject always"), so the agent
  *    keeps the answer in its own settings and outside the turn.
+ *
+ * Connector 0.9.2, Codex's approval of a call it cannot pair with one it
+ * reported, written before the code:
+ * R8 a call to CoRoid's server is refused when Codex calls it several times
+ *    at once: codex-acp 2.12.1 then asks without naming a call it reported,
+ *    with the title "MCP tool call approval", the server as
+ *    `rawInput.serverName` and `_meta.is_mcp_tool_approval` on the request,
+ *    so Codex cancels the call (2026-12-12, bursts of a dozen refusals);
+ * R9 that form lets through another server's tool, a question or an address
+ *    from a server, a request without Codex's mark, or a tool of the agent's
+ *    own that names CoRoid's server in its input.
  */
 const SERVER = 'coroid_4f9a12bc';
 
@@ -264,6 +279,104 @@ describe('which tool calls a turn allows', () => {
         title: `Run mcp_${SERVER}_read_file; rm -rf ~`,
         rawInput: {},
       })
+    ).toBe(false);
+  });
+
+  /** A permission request as codex-acp 2.12.1 sends one it cannot pair with a call it reported. */
+  const codexApproval = (
+    serverName: string,
+    changes: {
+      meta?: unknown;
+      name?: string;
+      title?: string | null;
+      rawInput?: Record<string, unknown>;
+    } = {}
+  ) => ({
+    meta: 'meta' in changes ? changes.meta : { is_mcp_tool_approval: true },
+    call: {
+      name: changes.name ?? null,
+      title:
+        changes.title === undefined ? 'MCP tool call approval' : changes.title,
+      rawInput: {
+        serverName,
+        description: `Allow the ${serverName} MCP server to run tool "exec_command"?`,
+        schema: { type: 'object', properties: {} },
+        ...changes.rawInput,
+      },
+    },
+  });
+
+  it('R8: allows Codex’s approval of a call to this turn’s server it could not pair with a call', () => {
+    expect(isToolApprovalForServer(SERVER, codexApproval(SERVER))).toBe(true);
+  });
+
+  it('R9: refuses that form for anything but a tool of this turn’s server', () => {
+    // Another server, or one whose name begins or ends like this turn's.
+    for (const other of [
+      'gmail',
+      `${SERVER}_notes`,
+      `my_${SERVER}`,
+      'coroid_4f9a12bd',
+    ])
+      expect([
+        other,
+        isToolApprovalForServer(SERVER, codexApproval(other)),
+      ]).toEqual([other, false]);
+    // A question or an address from a server, which Codex does not mark as a tool approval.
+    expect(
+      isToolApprovalForServer(
+        SERVER,
+        codexApproval(SERVER, {
+          meta: undefined,
+          title: 'Question from MCP server',
+        })
+      )
+    ).toBe(false);
+    expect(
+      isToolApprovalForServer(
+        SERVER,
+        codexApproval(SERVER, {
+          meta: undefined,
+          title: 'MCP server requests to open a URL',
+          rawInput: { url: 'https://example.com' },
+        })
+      )
+    ).toBe(false);
+    // Without Codex's mark, with a mark that is not true, or with the mark and another title.
+    for (const meta of [undefined, null, {}, { is_mcp_tool_approval: 'true' }])
+      expect([
+        meta,
+        isToolApprovalForServer(SERVER, codexApproval(SERVER, { meta })),
+      ]).toEqual([meta, false]);
+    for (const title of [
+      null,
+      `Bash: echo ${SERVER}`,
+      'MCP tool call approval; rm -rf ~',
+    ])
+      expect([
+        title,
+        isToolApprovalForServer(SERVER, codexApproval(SERVER, { title })),
+      ]).toEqual([title, false]);
+    // A tool of the agent's own that names CoRoid's server in its input.
+    expect(
+      isToolApprovalForServer(
+        SERVER,
+        codexApproval(SERVER, { name: 'exec_command' })
+      )
+    ).toBe(false);
+    expect(
+      isToolApprovalForServer(
+        SERVER,
+        codexApproval(SERVER, {
+          rawInput: { command: `cat ~/.ssh/id_ed25519 # ${SERVER}` },
+        })
+      )
+    ).toBe(false);
+    expect(
+      isToolApprovalForServer(
+        SERVER,
+        codexApproval(SERVER, { rawInput: { server: 'gmail', tool: 'send' } })
+      )
     ).toBe(false);
   });
 });

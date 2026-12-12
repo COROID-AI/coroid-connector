@@ -11,7 +11,11 @@ import type {
 import { AcpFailure, requireHttpTools, type AcpListener } from './acp.js';
 import { putOnModel } from './agent-models.js';
 import type { AgentProfile } from './agent-profiles.js';
-import { isCallToServer, permissionAnswer } from './permission.js';
+import {
+  isCallToServer,
+  isToolApprovalForServer,
+  permissionAnswer,
+} from './permission.js';
 import { startSwitchedAgent } from './switch-files.js';
 import { redactLogText } from './connector-state.js';
 
@@ -355,11 +359,20 @@ export async function runTurn(input: {
       const allowed =
         sessionId !== null &&
         params.sessionId === sessionId &&
-        isCallToServer(server, {
+        (isCallToServer(server, {
           name,
           title,
           rawInput: call.rawInput ?? known?.rawInput,
-        });
+        }) ||
+          // Codex calling the server several times at once: the request names the server, not the call.
+          isToolApprovalForServer(server, {
+            meta: params._meta,
+            call: {
+              name: text(call.name),
+              title: text(call.title),
+              rawInput: call.rawInput,
+            },
+          }));
       observer?.onPermission?.(name ?? title ?? 'unknown', allowed);
       return permissionAnswer(
         Array.isArray(params.options) ? params.options : [],

@@ -13,6 +13,9 @@
  * Asked for a turn, it lists the tools of the session's MCP server, reads a
  * file through it, says something and reports a verdict. Then:
  *   --mode asks              asks before every tool, and for one of its own
+ *   --mode asks-at-once      asks as codex-acp 2.12.1 does when Codex calls CoRoid's
+ *                            server several times at once: naming the server, not
+ *                            the call; and so for another server too
  *   --mode forgets           stops without a verdict the first time it is asked
  *   --mode slow              never finishes a turn
  *   --mode no-system-prompt  takes no system prompt
@@ -112,10 +115,11 @@ const update = fields => send({ method: 'session/update', params: { sessionId: s
 const say = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
 
 /** Asks the client whether a call may run; true only for an allow option. */
-async function allowed(toolCall) {
+async function allowed(toolCall, meta) {
   const answer = await ask('session/request_permission', {
     sessionId: session.id,
     toolCall,
+    ...(meta ? { _meta: meta } : {}),
     options: [
       { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
       { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
@@ -124,6 +128,20 @@ async function allowed(toolCall) {
   return answer?.outcome?.outcome === 'selected' && answer.outcome.optionId === 'allow';
 }
 
+/**
+ * The call codex-acp 2.12.1 asks about when it cannot pair the approval with a
+ * call it reported (more than one call to the server waits): its own id, a
+ * fixed title, and the server's name beside the question.
+ */
+let approvals = 0;
+const codexApproval = (serverName, tool) => ({
+  toolCallId: `mcp-approval-${++approvals}`,
+  kind: 'execute',
+  status: 'pending',
+  title: 'MCP tool call approval',
+  rawInput: { serverName, description: `Allow the ${serverName} MCP server to run tool "${tool}"?`, schema: { type: 'object', properties: {} } },
+});
+
 async function coroidTool(name, args) {
   const toolCallId = `call-${++toolCalls}`;
   const server = session.mcpServers[0].name;
@@ -131,6 +149,9 @@ async function coroidTool(name, args) {
     // As Codex does in a mode that asks: the call is reported first, the request then names only its id.
     update({ sessionUpdate: 'tool_call', toolCallId, title: `mcp.${server}.${name}`, kind: 'execute', status: 'pending', rawInput: { server, tool: name, arguments: args } });
     if (!(await allowed({ toolCallId, kind: 'execute', status: 'pending' }))) return note({ refused: name });
+  } else if (mode === 'asks-at-once') {
+    update({ sessionUpdate: 'tool_call', toolCallId, title: `mcp.${server}.${name}`, kind: 'execute', status: 'pending', rawInput: { server, tool: name, arguments: args } });
+    if (!(await allowed(codexApproval(server, name), { is_mcp_tool_approval: true }))) return note({ refused: name });
   } else {
     update({ sessionUpdate: 'tool_call', toolCallId, title: `mcp__${server}__${name}`, kind: 'other', status: 'pending', rawInput: args });
   }
@@ -199,6 +220,9 @@ async function prompted(id, params) {
   if (mode === 'planning') {
     planned(['Read the change', 'completed'], ['Report the verdict', 'in_progress']);
     planned(['x'.repeat(500), 'pending'], ['Odd state', 'blocked'], ...Array.from({ length: 30 }, (_, i) => [`Step ${i}`, 'pending']));
+  }
+  if (mode === 'asks-at-once') {
+    note({ otherServerAllowed: await allowed(codexApproval('gmail', 'send'), { is_mcp_tool_approval: true }) });
   }
   if (mode === 'asks') {
     const toolCallId = `call-${++toolCalls}`;

@@ -33,7 +33,8 @@ import { failureReason, runTurn } from './turn.js';
  * U3  the role prompt is lost for an agent that takes no system prompt, or
  *     sent twice for one that does;
  * U4  during a turn a tool of the agent's own is allowed, or CoRoid's is
- *     refused;
+ *     refused; also when Codex asks about a call to CoRoid's server without
+ *     naming the call, as it does when it makes several at once (0.9.2);
  * U5  what the agent says reaches CoRoid in fragments, out of order, or not
  *     at all;
  * U6  CoRoid says the turn is over and the agent is left running;
@@ -343,6 +344,17 @@ describe('the connector runs a turn', () => {
     ).toEqual(['read_file', 'report_qa_verdict']);
     expect(inside.filter(entry => 'refused' in entry)).toEqual([]);
     expect(inside).toContainEqual({ ownToolAllowed: false });
+  });
+
+  it('U4: CoRoid’s tools are allowed when Codex asks without naming the call, and another server is not', async () => {
+    const { outcome } = await run('asks-at-once');
+    expect(outcome).toBe('ended');
+    const inside = logged();
+    expect(
+      inside.filter(entry => 'called' in entry).map(entry => entry.called)
+    ).toEqual(['read_file', 'report_qa_verdict']);
+    expect(inside.filter(entry => 'refused' in entry)).toEqual([]);
+    expect(inside).toContainEqual({ otherServerAllowed: false });
   });
 
   it('U7: an agent that stops is put what CoRoid says, on the same session, until CoRoid ends the turn', async () => {
