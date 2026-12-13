@@ -7,7 +7,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { AgentProfile } from './agent-profiles.js';
 import { ADAPTERS } from './agent-install.js';
 import { AGENT_PROFILES, agentProfiles } from './agent-profiles.js';
@@ -61,6 +61,49 @@ import { probeAgent } from './probe.js';
  *     accepted automatically, a settings file that cannot be read), so the
  *     connector never gets to refuse its web fetch, web search and browser;
  *     or it is refused with its default settings.
+ *
+ * Codex's own MCP servers (2026-12-13: a turn's Codex called the person's
+ * `node_repl` server, which ran a command on the machine without asking),
+ * written before the code:
+ * A15 an MCP server the person's Codex configuration (`~/.codex/config.toml`)
+ *     names in a `[mcp_servers.<name>]` table (bare or quoted, with or
+ *     without sub-tables) is still on in a turn;
+ *     a server named in a form the connector does not read (an array of
+ *     tables, a profile's servers) is left on, instead of Codex being
+ *     refused;
+ *     a name the configuration does not hold is switched off (Codex then
+ *     refuses its whole configuration: "invalid transport"), as are names
+ *     that are only in a comment or inside a multi-line string;
+ *     a missing configuration refuses Codex, or one that cannot be read
+ *     does not;
+ *     the servers switched off in a turn are not the ones the configuration
+ *     names when the turn starts.
+ *
+ * CoRoid Review on #2744, written before the code:
+ * A16 a server whose key reaches `mcp_servers.<name>` in a form the connector
+ *     skipped is left on: a quoted key with a TOML escape
+ *     (`"mcp_\u0073ervers"`, `\U0000…`), keys under an `[mcp_servers]`
+ *     table, dotted keys at the top level; or a line the connector cannot
+ *     read (an escape TOML does not have, a line that is no table or key, a
+ *     value left open) is skipped instead of refused; or the lines of a
+ *     multi-line array are read as tables.
+ * A17 a server of Codex's system or managed configuration
+ *     (`/etc/codex/config.toml`, `/etc/codex/managed_config.toml`) is left
+ *     on, or one of those files that cannot be read is taken as empty.
+ * A18 the configuration names other servers once Codex has opened its
+ *     session than when the turn read it, and the turn is not told.
+ * A19 a refusal, which goes to CoRoid as the turn's reason, names the
+ *     person's home directory instead of `~/.codex/config.toml`.
+ *
+ * CoRoid Review on #2744, second round, written before the code:
+ * A20 a configuration that is TOML is read otherwise than TOML reads it:
+ *     words inside a multi-line string taken for a table (an escaped quote
+ *     before its closing quotes), or servers written inline at the top
+ *     refused although TOML names them plainly; a document that is not
+ *     TOML is read at all; `mcp_servers` or a server that is no table, or a
+ *     server's name with other characters than letters, digits, `-` and `_`
+ *     (a dot would split a key Codex is given), is switched off as if it
+ *     were well formed instead of refusing Codex.
  */
 const STAND_IN = join(__dirname, 'test-utils', 'stand-in-agent.mjs');
 const scratch = mkdtempSync(join(tmpdir(), 'coroid-connector-probe-'));
@@ -475,8 +518,8 @@ describe('what the connector finds out about an agent', () => {
     expect(tried.antigravity.tried('1.4.0')).toBe(false);
     expect(tried.claude.tried('0.109.1')).toBe(false);
     expect(tried.claude.tried('0.113.0')).toBe(true);
-    expect(tried.codex.tried('2.12.1')).toBe(true);
-    expect(tried.codex.tried('2.6.0')).toBe(false);
+    expect(tried.codex.tried('2.14.1')).toBe(true);
+    expect(tried.codex.tried('2.12.1')).toBe(false);
     expect(tried.opencode.tried('2.2.7')).toBe(true);
     // Cursor's CLI updates itself; the profile takes the builds of the month it was tried in (Plan 48).
     expect(tried.cursor.tried('2026.11.13-eacade1')).toBe(true);
@@ -486,7 +529,7 @@ describe('what the connector finds out about an agent', () => {
       '@agentclientprotocol/claude-agent-acp': '0.113.0',
     });
     expect(ADAPTERS.codex.manifest.dependencies).toEqual({
-      '@agentclientprotocol/codex-acp': '2.12.1',
+      '@agentclientprotocol/codex-acp': '2.14.1',
     });
   });
 
@@ -634,6 +677,247 @@ describe('what the connector finds out about an agent', () => {
     expect(
       existsSync(join(home, '.gemini', 'antigravity-cli', cliDirName))
     ).toBe(false);
+  });
+
+  it('A15: Codex starts with every MCP server of the person’s own configuration switched off', () => {
+    const home = mkdtempSync(join(scratch, 'codex-home-'));
+    const codex = () => {
+      const known = agentProfiles(home).find(one => one.id === 'codex');
+      if (!known) throw new Error('no Codex profile');
+      return known;
+    };
+    const config = (content: string) => {
+      mkdirSync(join(home, '.codex'), { recursive: true });
+      writeFileSync(join(home, '.codex', 'config.toml'), content);
+    };
+    const codexConfig = (): Record<string, unknown> =>
+      JSON.parse(
+        codex().ownToolsOff('coroid_0123456789ab').env?.CODEX_CONFIG ?? '{}'
+      ) as Record<string, unknown>;
+
+    // No configuration: nothing of the person's to switch off.
+    expect(codex().refuses?.()).toBeNull();
+    expect(codexConfig().mcp_servers).toBeUndefined();
+
+    config(
+      [
+        'model = "gpt-6.3-astra" # [mcp_servers.in_a_comment]',
+        'developer_instructions = """',
+        '[mcp_servers.inside_a_string]',
+        '"""',
+        '[features]',
+        'apps = true',
+        '',
+        '[mcp_servers.linear]',
+        'url = "https://mcp.linear.app/mcp"',
+        '',
+        '[ mcp_servers . "node_repl" ]',
+        'command = "/Applications/Some.app/node_repl"',
+        '[mcp_servers.node_repl.env]',
+        'NODE_PATH = "/x" # mcp_servers in a comment',
+        "[mcp_servers.'openseo-2']",
+        'enabled = true',
+        '[mcp_servers.computer-use]',
+        'enabled = false',
+        '# [mcp_servers.commented_out]',
+        '[notice.model_migrations]',
+        '"gpt-5.2" = "gpt-5.2-codex"',
+      ].join('\n')
+    );
+    expect(codex().refuses?.()).toBeNull();
+    expect(codexConfig()).toEqual({
+      features: {
+        shell_tool: false,
+        unified_exec: false,
+        apps: false,
+        plugins: false,
+        multi_agent: false,
+        view_image: false,
+        image_generation: false,
+        browser_use: false,
+        computer_use: false,
+      },
+      web_search: 'disabled',
+      mcp_servers: {
+        linear: { enabled: false },
+        node_repl: { enabled: false },
+        'openseo-2': { enabled: false },
+        'computer-use': { enabled: false },
+      },
+    });
+
+    // Forms the connector does not read: Codex is not used, and a turn does not start it.
+    for (const unread of [
+      '[mcp_servers]\nlinear = "https://mcp.linear.app/mcp"',
+      '[[mcp_servers.linear]]\nurl = "https://mcp.linear.app/mcp"',
+      '[profiles.work.mcp_servers.linear]\nurl = "https://mcp.linear.app/mcp"',
+      '[mcp_servers."unterminated]',
+    ]) {
+      config(unread);
+      expect([unread, codex().refuses?.()]).toEqual([
+        unread,
+        expect.stringMatching(/MCP servers/),
+      ]);
+      expect(() => codex().ownToolsOff('coroid_0123456789ab')).toThrow(
+        /MCP servers/
+      );
+    }
+
+    // A configuration that cannot be read is refused, not taken as empty.
+    rmSync(join(home, '.codex', 'config.toml'));
+    mkdirSync(join(home, '.codex', 'config.toml'));
+    expect(codex().refuses?.()).toMatch(/could not be read/);
+    expect(() => codex().ownToolsOff('coroid_0123456789ab')).toThrow(
+      /could not be read/
+    );
+  });
+
+  describe('Codex’s configuration as Codex reads it', () => {
+    const home = mkdtempSync(join(scratch, 'codex-home-'));
+    const system = mkdtempSync(join(scratch, 'codex-etc-'));
+    const user = join(home, '.codex', 'config.toml');
+    const codex = () => {
+      const known = agentProfiles(home, system).find(one => one.id === 'codex');
+      if (!known) throw new Error('no Codex profile');
+      return known;
+    };
+    const write = (file: string, content: string) => {
+      mkdirSync(dirname(file), { recursive: true });
+      rmSync(file, { recursive: true, force: true });
+      writeFileSync(file, content);
+    };
+    const switchedOff = (): string[] =>
+      Object.keys(
+        (
+          JSON.parse(
+            codex().ownToolsOff('coroid_0123456789ab').env?.CODEX_CONFIG ?? '{}'
+          ) as { mcp_servers?: Record<string, unknown> }
+        ).mcp_servers ?? {}
+      );
+    afterEach(() => {
+      rmSync(join(home, '.codex'), { recursive: true, force: true });
+      rmSync(system, { recursive: true, force: true });
+      mkdirSync(system);
+    });
+
+    it('A16: every key that reaches mcp_servers.<name> is read, escapes too, and anything unread refuses Codex', () => {
+      const read: Array<[string, string[]]> = [
+        ['[mcp_servers]\nlinear = { url = "x" }', ['linear']],
+        [
+          '[mcp_servers]\nlinear.url = "x"\nnode_repl.command = "y"',
+          ['linear', 'node_repl'],
+        ],
+        ['mcp_servers.linear.url = "x"', ['linear']],
+        ['"mcp_servers".linear.url = "x"', ['linear']],
+        ['["mcp_\\u0073ervers".linear]\nurl = "x"', ['linear']],
+        ['["mcp_\\U00000073ervers"."lin\\u0065ar"]\nurl = "x"', ['linear']],
+        ['"mcp_\\u0073ervers".linear.url = "x"', ['linear']],
+        [
+          'args = [\n  "[mcp_servers.not_a_table]",\n  [ "nested" ],\n  """\n[mcp_servers.in_a_string]\n""",\n]\n[mcp_servers.linear]\nurl = "x"',
+          ['linear'],
+        ],
+      ];
+      for (const [form, names] of read) {
+        write(user, form);
+        expect([form, codex().refuses?.()]).toEqual([form, null]);
+        expect([form, switchedOff()]).toEqual([form, names]);
+      }
+      for (const unread of [
+        '["mcp_\\q".linear]\nurl = "x"',
+        '"mcp_\\u0073ervers" = ["linear"]',
+        '[mcp_servers.linear]\nurl = "x"\nthis is no toml',
+        '[mcp_servers.linear]\nargs = [\n  "unclosed"',
+        '[mcp_servers.linear] trailing',
+      ]) {
+        write(user, unread);
+        expect([unread, codex().refuses?.()]).toEqual([
+          unread,
+          expect.stringMatching(/MCP servers/),
+        ]);
+      }
+    });
+
+    it('A20: Codex’s configuration is read as TOML reads it, and servers TOML does not hold as named tables refuse Codex', () => {
+      const read: Array<[string, string[]]> = [
+        [
+          'mcp_servers = { linear = { url = "x" }, node_repl = {} }',
+          ['linear', 'node_repl'],
+        ],
+        [
+          'notes = """x' +
+            '\\' +
+            '"""\n[mcp_servers.inside_a_string]\nurl = "y"\n"""\n[mcp_servers.linear]\nurl = "x"',
+          ['linear'],
+        ],
+        [
+          "notes = '''\n[mcp_servers.inside_a_literal]\n'''\n[mcp_servers.linear]\nurl = 'x'",
+          ['linear'],
+        ],
+      ];
+      for (const [form, names] of read) {
+        write(user, form);
+        expect([form, codex().refuses?.()]).toEqual([form, null]);
+        expect([form, switchedOff()]).toEqual([form, names]);
+      }
+      for (const refused of [
+        '[mcp_servers]\nlinear = "x"',
+        'mcp_servers = ["linear"]',
+        '[mcp_servers."a.b"]\nurl = "x"',
+        '[mcp_servers."with space"]\nurl = "x"',
+        '[mcp_servers.linear]\nurl = "x"\n[mcp_servers.linear]\nurl = "y"',
+      ]) {
+        write(user, refused);
+        expect([refused, codex().refuses?.()]).toEqual([
+          refused,
+          expect.stringMatching(/MCP servers/),
+        ]);
+      }
+    });
+
+    it('A17: the system and managed configurations’ servers are switched off too, and one that cannot be read refuses Codex', () => {
+      write(join(system, 'config.toml'), '[mcp_servers.corp]\nurl = "x"');
+      write(
+        join(system, 'managed_config.toml'),
+        '[mcp_servers.managed]\ncommand = "y"'
+      );
+      write(
+        user,
+        '[mcp_servers.linear]\nurl = "x"\n[mcp_servers.corp.env]\nA = "1"'
+      );
+      expect(codex().refuses?.()).toBeNull();
+      expect(switchedOff().sort()).toEqual(['corp', 'linear', 'managed']);
+
+      rmSync(join(system, 'managed_config.toml'));
+      mkdirSync(join(system, 'managed_config.toml'));
+      expect(codex().refuses?.()).toBe(
+        `Codex's configuration (${join(system, 'managed_config.toml')}) could not be read, so CoRoid cannot tell which MCP servers Codex would start`
+      );
+    });
+
+    it('A18: a switch whose configuration names other servers once the session is open says so', () => {
+      write(user, '[mcp_servers.linear]\nurl = "x"');
+      const switched = codex().ownToolsOff('coroid_0123456789ab');
+      expect(switched.confirm?.()).toBeNull();
+      write(
+        user,
+        '[mcp_servers.linear]\nurl = "x"\n[mcp_servers.added]\nurl = "y"'
+      );
+      expect(switched.confirm?.()).toMatch(/changed while the turn started/);
+      write(user, '[profiles.work.mcp_servers.linear]\nurl = "x"');
+      expect(switched.confirm?.()).toMatch(/MCP servers/);
+    });
+
+    it('A19: a refusal names ~/.codex/config.toml, never the home directory', () => {
+      write(user, '[profiles.work.mcp_servers.linear]\nurl = "x"');
+      const refusal = codex().refuses?.() ?? '';
+      expect(refusal).toContain('~/.codex/config.toml');
+      expect(refusal).not.toContain(home);
+      rmSync(user);
+      mkdirSync(user);
+      expect(codex().refuses?.()).toBe(
+        "Codex's configuration (~/.codex/config.toml) could not be read, so CoRoid cannot tell which MCP servers Codex would start"
+      );
+    });
   });
 
   it('B6: captures human-readable model labels dynamically from ACP configOptions without hardcoding models', () => {

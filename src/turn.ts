@@ -481,6 +481,9 @@ export async function runTurn(input: {
     );
     sessionId = text(session.sessionId);
     if (!sessionId) throw new AcpFailure(`${profile.name} opened no session`);
+    // U21: the agent read its own settings after the switch was made from them.
+    const unconfirmed = switched.confirm?.() ?? null;
+    if (unconfirmed) throw new AcpFailure(unconfirmed);
     if (profile.mode)
       await agent.request(
         'session/set_mode',

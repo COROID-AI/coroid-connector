@@ -85,6 +85,10 @@ import { failureReason, runTurn } from './turn.js';
  *     is not written, so the agent starts with its own tools;
  * U17 an agent that refuses on this machine (Cursor whose settings run tools
  *     without asking) is started for a turn.
+ * U21 (CoRoid Review on #2744) what the switch was built from changes
+ *     between the switch and the session (Codex reads its configuration in
+ *     between), and the turn goes on: CoRoid's work is asked of an agent with
+ *     a server the switch did not switch off.
  */
 const STAND_IN = join(__dirname, 'test-utils', 'stand-in-agent.mjs');
 const scratch = mkdtempSync(join(tmpdir(), 'coroid-connector-turn-'));
@@ -477,6 +481,27 @@ describe('the connector runs a turn', () => {
       { type: 'failed', reason: 'Cursor runs some tools without asking' },
     ]);
     expect(refused.pids).toEqual([]);
+  });
+
+  it('U21: a switch the opened session no longer matches fails the turn before anything is asked of the agent', async () => {
+    const changed = await run('ready', {
+      profile: {
+        ownToolsOff: server => ({
+          env: { STAND_IN_RECORD: record, STAND_IN_LOG: log },
+          sessionMeta: { standIn: { only: server } },
+          confirm: () => 'The configuration changed while the turn started',
+        }),
+      },
+    });
+    expect(changed.outcome).toBe('failed');
+    expect(changed.events).toEqual([
+      {
+        type: 'failed',
+        reason: 'The configuration changed while the turn started',
+      },
+    ]);
+    expect(logged().filter(entry => 'prompt' in entry)).toEqual([]);
+    expect(coroid.toolRequests).toEqual([]);
   });
 
   const offering = (...flags: string[]): Partial<AgentProfile> => ({

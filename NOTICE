@@ -3,6 +3,10 @@ Copyright 2026 CoNeuroid AB
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
+The connector's one file includes smol-toml (https://github.com/squirrelchat/smol-toml),
+Copyright (c) Squirrel Chat et al., under the BSD 3-Clause License. Its
+licence is reproduced at the end of dist/coroid-connector.mjs.
+
 The coding agents and ACP adapters the connector installs on request
 (`coroid-connector add`) are not part of this product. Each is downloaded from
 its publisher on npm under its own licence.

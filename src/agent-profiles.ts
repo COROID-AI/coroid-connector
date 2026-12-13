@@ -8,6 +8,11 @@ import {
   installedAdapter,
   isAddableAgent,
 } from './agent-install.js';
+import {
+  CODEX_SYSTEM_DIR,
+  codexOwnServers,
+  codexSettingsRefusal,
+} from './codex-settings.js';
 import { cursorSettingsRefusal } from './cursor-settings.js';
 import { resolveBinary } from './resolve-binary.js';
 
@@ -31,6 +36,11 @@ export interface AgentSwitch {
   prepare?(): void;
   /** Cleans up any external per-session switch state when the agent stops. */
   cleanup?(): void;
+  /**
+   * Why the opened session may not be used after all, asked once the agent
+   * has opened it (it read its own settings in between); null when it may.
+   */
+  confirm?(): string | null;
 }
 
 export interface AgentProfile {
@@ -105,34 +115,60 @@ function antigravitySwitch(home: string): AgentSwitch {
   };
 }
 
+/**
+ * Codex's switch: its own features off, and every MCP server of its
+ * configuration (`codexOwnServers`). Read when a turn starts, and again once
+ * Codex has opened the session; a configuration whose servers cannot be told,
+ * or that names other servers by then, gets no work.
+ */
+function codexSwitch(home: string, system: string): AgentSwitch {
+  const own = codexOwnServers(home, system);
+  if ('refusal' in own) throw new Error(own.refusal);
+  const servers = Object.fromEntries(
+    own.servers.map(name => [name, { enabled: false }])
+  );
+  return {
+    env: {
+      CODEX_PATH: undefined,
+      CODEX_CONFIG: JSON.stringify({
+        features: {
+          shell_tool: false,
+          unified_exec: false,
+          apps: false,
+          plugins: false,
+          multi_agent: false,
+          view_image: false,
+          image_generation: false,
+          browser_use: false,
+          computer_use: false,
+        },
+        web_search: 'disabled',
+        ...(own.servers.length > 0 ? { mcp_servers: servers } : {}),
+      }),
+    },
+    confirm: () => {
+      const now = codexOwnServers(home, system);
+      if ('refusal' in now) return now.refusal;
+      const same =
+        now.servers.length === own.servers.length &&
+        now.servers.every(name => own.servers.includes(name));
+      return same
+        ? null
+        : "Codex's configuration changed while the turn started: it names other MCP servers than the turn switched off";
+    },
+  };
+}
+
 export const AGENT_PROFILES: AgentProfile[] = [
   {
     id: 'codex',
     name: 'Codex',
     // The adapter brings the Codex version it was built for, so the tried pair is what runs.
     command: null,
-    ownToolsOff: () => ({
-      env: {
-        CODEX_PATH: undefined,
-        CODEX_CONFIG: JSON.stringify({
-          features: {
-            shell_tool: false,
-            unified_exec: false,
-            apps: false,
-            plugins: false,
-            multi_agent: false,
-            view_image: false,
-            image_generation: false,
-            browser_use: false,
-            computer_use: false,
-          },
-          web_search: 'disabled',
-        }),
-      },
-    }),
+    ownToolsOff: () => codexSwitch(homedir(), CODEX_SYSTEM_DIR),
     mode: 'read-only',
     switchedOffBy:
-      'CODEX_CONFIG: features shell_tool, unified_exec, apps, plugins, multi_agent, view_image, image_generation, browser_use, computer_use off and web_search disabled; session mode read-only',
+      'CODEX_CONFIG: features shell_tool, unified_exec, apps, plugins, multi_agent, view_image, image_generation, browser_use, computer_use off, web_search disabled, and every MCP server of Codex’s configuration (/etc/codex, ~/.codex/config.toml) disabled; session mode read-only',
     tried: version => version === CODEX_ADAPTER,
   },
   {
@@ -246,7 +282,10 @@ export const AGENT_PROFILES: AgentProfile[] = [
  * the connector; OpenCode, Cursor and Antigravity from the person's own
  * installation (searching standard install paths when not on PATH).
  */
-export function agentProfiles(home: string): AgentProfile[] {
+export function agentProfiles(
+  home: string,
+  codexSystem: string = CODEX_SYSTEM_DIR
+): AgentProfile[] {
   return AGENT_PROFILES.map(profile => {
     if (profile.id === 'cursor') {
       const bin = resolveBinary('agent', {
@@ -291,6 +330,15 @@ export function agentProfiles(home: string): AgentProfile[] {
     }
     if (!isAddableAgent(profile.id)) return profile;
     const entry = installedAdapter(home, profile.id);
-    return { ...profile, command: entry ? [process.execPath, entry] : null };
+    const command = entry ? [process.execPath, entry] : null;
+    if (profile.id === 'codex') {
+      return {
+        ...profile,
+        command,
+        refuses: () => codexSettingsRefusal(home, codexSystem),
+        ownToolsOff: () => codexSwitch(home, codexSystem),
+      };
+    }
+    return { ...profile, command };
   });
 }

@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /**
  * Builds the connector into one file, dist/coroid-connector.mjs: its source
- * and nothing else (the adapters it installs on request are not bundled).
+ * and smol-toml, the TOML parser it reads Codex's configuration with (its
+ * BSD-3-Clause notice is kept at the end of the file). The adapters it
+ * installs on request are not bundled.
  * The public repository's release builds with this script, and CoRoid's own
  * repository builds the same bytes with it.
  */
@@ -22,10 +24,17 @@ export async function buildConnector() {
     target: 'node20',
     format: 'esm',
     write: false,
-    legalComments: 'none',
+    legalComments: 'eof',
     banner: { js: '#!/usr/bin/env node' },
   });
-  return Buffer.from(built.outputFiles[0].contents);
+  // esbuild names each bundled module in a comment, by its path from here. In
+  // CoRoid's repository npm hoists smol-toml two directories up; the comment
+  // names it from its node_modules, as the public repository has it, so both
+  // build the same bytes wherever the package is installed.
+  const text = Buffer.from(built.outputFiles[0].contents)
+    .toString('utf8')
+    .replace(/^\/\/ (?:[^\n]*\/)?node_modules\//gm, '// node_modules/');
+  return Buffer.from(text, 'utf8');
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
