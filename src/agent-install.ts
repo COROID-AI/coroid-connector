@@ -103,8 +103,9 @@ export function installedAdapter(
 /**
  * Adds an agent: installs its adapter (`installAdapter`), and signs Codex in
  * for the connector, in a home of its own (`codex-home.ts`): with a device
- * code when `deviceCode` is set (`--no-browser`). True once the agent is
- * ready to sign in to or, for Codex, signed in.
+ * code when `deviceCode` is set (`--no-browser`), and only `inTerminal`,
+ * where someone can. False when the install failed, or a sign-in was started
+ * and did not succeed.
  */
 export async function addAgent(
   agent: AddableAgent,
@@ -112,6 +113,7 @@ export async function addAgent(
     home: string;
     npm?: string[];
     deviceCode?: boolean;
+    inTerminal?: boolean;
     say(line: string): void;
   }
 ): Promise<boolean> {
@@ -120,6 +122,7 @@ export async function addAgent(
   if (agent !== 'codex' || !entry) return true;
   return signInCodex(entry, options.home, {
     deviceCode: options.deviceCode ?? false,
+    inTerminal: options.inTerminal ?? false,
     say: options.say,
   });
 }

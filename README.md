@@ -127,8 +127,10 @@ Codex runs CoRoid's turns in a home of the connector's own,
 `~/.coroid/connector/codex`, never in your `~/.codex`: none of your plugins,
 apps, hooks, MCP servers or settings reach a turn, and your own Codex is left
 as it is. `coroid-connector add codex` signs Codex in there once, in your
-browser (with `--no-browser`, by a device code). After upgrading from a
-version before 0.9.4, run it once, then restart the connector.
+browser (with `--no-browser`, by a device code). Run without a terminal (a
+script, CI), it adds the adapter and leaves the sign-in for later. After
+upgrading from a version before 0.9.4, run it once in a terminal, then
+restart the connector.
 
 ### Your organization's own CoRoid
 

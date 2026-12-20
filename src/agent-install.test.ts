@@ -50,6 +50,10 @@ import { probeAgent } from './probe.js';
  *    it signs in again a Codex that is signed in; or it says Codex is signed
  *    in when the sign-in failed; or a machine without a browser has no way
  *    to sign in.
+ * C5 (found by the public repository's Windows CI, before 0.9.4 was
+ *    released) `add codex` where no one can sign in (CI, a script without a
+ *    terminal) waits for a sign-in that never comes, or fails though the
+ *    adapter was added; or does not say how to sign in later.
  */
 // The real path: on macOS the temporary directory is a link, and a process reports where it really runs.
 const scratch = realpathSync(
@@ -282,6 +286,7 @@ describe('Codex, signed in for the connector', () => {
         home: dir,
         npm: npm.command,
         deviceCode,
+        inTerminal: true,
         say: line => said.push(line),
       });
     const own = join(dir, '.coroid', 'connector', 'codex');
@@ -313,6 +318,7 @@ describe('Codex, signed in for the connector', () => {
         home: dir,
         npm: npm.command,
         deviceCode: true,
+        inTerminal: true,
         say: line => said.push(line),
       })
     ).toBe(false);
@@ -328,6 +334,46 @@ describe('Codex, signed in for the connector', () => {
       /Codex is not signed in for the connector.*coroid-connector add codex/s
     );
     expect(said.join('\n')).not.toMatch(/Codex is signed in/);
+  });
+});
+
+describe('Codex, added where no one can sign in', () => {
+  it('C5: without a terminal it adds the adapter, starts no sign-in, and says how to sign in', async () => {
+    const dir = home();
+    const npm = fakeNpm(dir, { codex: true });
+    const said: string[] = [];
+    expect(
+      await addAgent('codex', {
+        home: dir,
+        npm: npm.command,
+        inTerminal: false,
+        say: line => said.push(line),
+      })
+    ).toBe(true);
+    expect(installedAdapter(dir, 'codex')).toBeTruthy();
+    expect(npm.codexCalls().map(call => call.args)).toEqual([
+      ['cli', 'login', 'status'],
+    ]);
+    expect(said.join('\n')).toMatch(
+      /Codex is not signed in for the connector.*coroid-connector add codex in a terminal/s
+    );
+    expect(said.join('\n')).not.toMatch(/Codex is signed in/);
+
+    // Signed in already, it says so, terminal or not.
+    writeFileSync(
+      join(dir, '.coroid', 'connector', 'codex', 'signed-in'),
+      'yes'
+    );
+    said.length = 0;
+    expect(
+      await addAgent('codex', {
+        home: dir,
+        npm: npm.command,
+        inTerminal: false,
+        say: line => said.push(line),
+      })
+    ).toBe(true);
+    expect(said.join('\n')).toMatch(/Codex is signed in for the connector/);
   });
 });
 

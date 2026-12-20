@@ -652,6 +652,8 @@ export async function main(args: string[]): Promise<number> {
     return (await addAgent(parsed.agentArg, {
       home: homedir(),
       deviceCode: !parsed.browser,
+      // A sign-in waits for a person: none is started where no one can answer (CI, a script).
+      inTerminal: process.stdin.isTTY === true,
       say,
     }))
       ? 0

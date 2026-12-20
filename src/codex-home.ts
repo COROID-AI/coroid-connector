@@ -139,15 +139,23 @@ const signedIn = async (entry: string, home: string): Promise<boolean> =>
 
 /**
  * Signs Codex in for the connector, in its own home, unless it is signed in:
- * in the browser, or with a device code on a machine without one. True once
- * Codex says it is signed in there.
+ * in the browser, or with a device code on a machine without one. Only in a
+ * terminal: where no one can sign in (CI, a script), a sign-in would wait for
+ * ever, so it is left for later and the person is told how. False only when a
+ * sign-in was started and Codex does not say it is signed in after it.
  */
 export async function signInCodex(
   entry: string,
   home: string,
-  options: { deviceCode: boolean; say(line: string): void }
+  options: { deviceCode: boolean; inTerminal: boolean; say(line: string): void }
 ): Promise<boolean> {
   if (!(await signedIn(entry, home))) {
+    if (!options.inTerminal) {
+      options.say(
+        'Codex is not signed in for the connector, so CoRoid’s turns will not run on it yet. To sign it in, run coroid-connector add codex in a terminal.'
+      );
+      return true;
+    }
     options.say(
       'Sign in to Codex for the connector. This sign-in is the connector’s own, kept in ~/.coroid/connector/codex; your own Codex stays as it is.'
     );
