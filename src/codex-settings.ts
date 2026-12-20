@@ -7,8 +7,9 @@ import { parse, TomlError } from 'smol-toml';
  * configuration names in each session, also in a connector's turn: there a
  * person's `node_repl` server ran a command on the machine without asking,
  * though Codex's shell was switched off. A turn switches each of them off
- * (`mcp_servers.<name>.enabled = false` in `CODEX_CONFIG`), so the turn's
- * one server is the only one Codex has.
+ * (`mcp_servers.<name>.enabled = false`, in the configuration of the
+ * connector's own Codex home and in `CODEX_CONFIG`), so the turn's one
+ * server is the only one Codex has.
  *
  * The connector reads the configuration files Codex reads, here on the
  * machine, and keeps only the names of their servers; nothing of the files
@@ -21,11 +22,13 @@ import { parse, TomlError } from 'smol-toml';
  * `_` would leave a server on or unknown, so Codex is then not used, and the
  * person is told why.
  *
- * The files: Codex's system and managed configuration (`/etc/codex`) and the
- * person's own (`~/.codex/config.toml`; the connector does not pass
- * `CODEX_HOME` on). A turn's directory is a new one of the system's
- * temporary directory, so no project's `.codex/config.toml` applies to it.
- * Codex's other layers are not files the connector can read: settings an
+ * The files: Codex's system and managed configuration (`/etc/codex`), which
+ * Codex reads whatever its home. Its home is the connector's own
+ * (`codex-home.ts`, from 0.9.4), whose configuration the connector writes, so
+ * the person's own (`~/.codex/config.toml`) is not Codex's in a turn and is
+ * not read. A turn's directory is a new one of the system's temporary
+ * directory, so no project's `.codex/config.toml` applies to it. Codex's
+ * other layers are not files the connector can read: settings an
  * organization manages through the operating system (MDM) or its ChatGPT
  * workspace.
  */
@@ -94,20 +97,14 @@ const missing = (error: unknown): boolean =>
   'code' in error &&
   error.code === 'ENOENT';
 
-/** The MCP servers Codex's configuration names, or why they cannot be told. */
+/** The MCP servers Codex's system configuration names, or why they cannot be told. */
 export function codexOwnServers(
-  home: string,
   system: string = CODEX_SYSTEM_DIR
 ): CodexOwnServers {
-  // Labelled as the person knows them: a refusal goes to CoRoid as the turn's reason, without their home directory.
   const files = [
     join(system, 'config.toml'),
     join(system, 'managed_config.toml'),
   ].map(path => ({ path, label: path }));
-  files.push({
-    path: join(home, '.codex', 'config.toml'),
-    label: '~/.codex/config.toml',
-  });
   const servers: string[] = [];
   for (const { path, label } of files) {
     let content: string;
@@ -132,9 +129,8 @@ export function codexOwnServers(
 
 /** Why Codex may not be used on this machine, or null. */
 export function codexSettingsRefusal(
-  home: string,
   system: string = CODEX_SYSTEM_DIR
 ): string | null {
-  const own = codexOwnServers(home, system);
+  const own = codexOwnServers(system);
   return 'refusal' in own ? own.refusal : null;
 }

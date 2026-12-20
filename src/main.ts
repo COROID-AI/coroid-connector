@@ -61,8 +61,10 @@ Usage:
       Checks detected coding tools, models, and sign-in status.
   coroid-connector doctor [--api <address>] [--json]
       Runs full diagnostics (runtime, API reachability, auth, lock, all tools).
-  coroid-connector add codex|claude
+  coroid-connector add codex|claude [--no-browser]
       Installs the release-locked ACP adapter (~350 MB) into ~/.coroid/connector/agents.
+      Codex is then signed in for the connector, in ~/.coroid/connector/codex
+      (with --no-browser, by a device code); your own Codex stays as it is.
       OpenCode, Cursor, and Antigravity (agy) use your local installation directly.
   coroid-connector logout [--api <address>]
       Forgets this machine's sign-in and revokes its token.
@@ -647,7 +649,13 @@ export async function main(args: string[]): Promise<number> {
       );
       return 2;
     }
-    return (await addAgent(parsed.agentArg, { home: homedir(), say })) ? 0 : 1;
+    return (await addAgent(parsed.agentArg, {
+      home: homedir(),
+      deviceCode: !parsed.browser,
+      say,
+    }))
+      ? 0
+      : 1;
   }
   const savedIn = savedApiFile(
     parsed.stateDir ?? join(homedir(), '.coroid', 'connector')

@@ -4,10 +4,12 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { parse } from 'smol-toml';
 import type { AgentProfile } from './agent-profiles.js';
 import { ADAPTERS } from './agent-install.js';
 import { AGENT_PROFILES, agentProfiles } from './agent-profiles.js';
@@ -104,10 +106,36 @@ import { probeAgent } from './probe.js';
  *     server's name with other characters than letters, digits, `-` and `_`
  *     (a dot would split a key Codex is given), is switched off as if it
  *     were well formed instead of refusing Codex.
+ *
+ * Connector 0.9.4, Codex in a home of the connector's own (2026-12-20: in the
+ * person's home, a turn's Codex started node_repl, computer use, ChatGPT's
+ * apps, Stripe and Linear, and ran the person's hooks 1,625 times, though
+ * the session's own settings switched all of it off: codex-acp gives Codex
+ * those settings per session, and Codex starts these with its process),
+ * written before the code:
+ * C1 a turn's Codex runs in the person's Codex home (`~/.codex`), so their
+ *    plugins and the servers those bring, ChatGPT's apps and their hooks
+ *    reach CoRoid's turn;
+ * C2 the connector's Codex home can be read by other users of the machine,
+ *    or its configuration does not switch Codex's own features off when
+ *    Codex starts, or does not switch off the servers of Codex's system
+ *    configuration there, or a configuration someone changed is kept; or it
+ *    is written again though it is the same, which wakes every watcher of
+ *    the file at each turn;
+ * C3 the person's own Codex configuration, which Codex no longer reads,
+ *    still decides whether Codex may be used, or which servers a turn
+ *    switches off. (A19 then no longer arises: no file in the person's home
+ *    is read for Codex.)
  */
 const STAND_IN = join(__dirname, 'test-utils', 'stand-in-agent.mjs');
 const scratch = mkdtempSync(join(tmpdir(), 'coroid-connector-probe-'));
 const record = join(scratch, 'record.json');
+/** The profiles as on a machine of the test's own: Codex's switch writes the configuration of its home there. */
+const isolatedProfiles = (): AgentProfile[] =>
+  agentProfiles(
+    mkdtempSync(join(scratch, 'home-')),
+    mkdtempSync(join(scratch, 'etc-'))
+  );
 
 const profile = (
   mode: string,
@@ -151,7 +179,7 @@ describe('what the connector finds out about an agent', () => {
   ])(
     'runs the pinned %s engine even when the parent has an executable override',
     async (agent, override) => {
-      const pinned = AGENT_PROFILES.find(known => known.id === agent);
+      const pinned = isolatedProfiles().find(known => known.id === agent);
       if (!pinned) throw new Error(`Missing ${agent} profile`);
       const record = join(scratch, `${agent}-environment.json`);
       const parent = jest.replaceProperty(process, 'env', {
@@ -502,7 +530,7 @@ describe('what the connector finds out about an agent', () => {
       'cursor',
       'opencode',
     ]);
-    for (const known of AGENT_PROFILES) {
+    for (const known of isolatedProfiles()) {
       const switched = known.ownToolsOff('coroid_0123456789ab');
       expect([known.id, Object.keys(switched).length > 0]).toEqual([
         known.id,
@@ -679,23 +707,23 @@ describe('what the connector finds out about an agent', () => {
     ).toBe(false);
   });
 
-  it('A15: Codex starts with every MCP server of the person’s own configuration switched off', () => {
+  it('A15: Codex starts with every MCP server of its system configuration switched off', () => {
     const home = mkdtempSync(join(scratch, 'codex-home-'));
+    const system = mkdtempSync(join(scratch, 'codex-etc-'));
     const codex = () => {
-      const known = agentProfiles(home).find(one => one.id === 'codex');
+      const known = agentProfiles(home, system).find(one => one.id === 'codex');
       if (!known) throw new Error('no Codex profile');
       return known;
     };
     const config = (content: string) => {
-      mkdirSync(join(home, '.codex'), { recursive: true });
-      writeFileSync(join(home, '.codex', 'config.toml'), content);
+      writeFileSync(join(system, 'config.toml'), content);
     };
     const codexConfig = (): Record<string, unknown> =>
       JSON.parse(
         codex().ownToolsOff('coroid_0123456789ab').env?.CODEX_CONFIG ?? '{}'
       ) as Record<string, unknown>;
 
-    // No configuration: nothing of the person's to switch off.
+    // No configuration: nothing to switch off.
     expect(codex().refuses?.()).toBeNull();
     expect(codexConfig().mcp_servers).toBeUndefined();
 
@@ -764,18 +792,117 @@ describe('what the connector finds out about an agent', () => {
     }
 
     // A configuration that cannot be read is refused, not taken as empty.
-    rmSync(join(home, '.codex', 'config.toml'));
-    mkdirSync(join(home, '.codex', 'config.toml'));
+    rmSync(join(system, 'config.toml'));
+    mkdirSync(join(system, 'config.toml'));
     expect(codex().refuses?.()).toMatch(/could not be read/);
     expect(() => codex().ownToolsOff('coroid_0123456789ab')).toThrow(
       /could not be read/
     );
   });
 
+  describe('Codex in a home of the connector’s own', () => {
+    const features = [
+      'apps',
+      'plugins',
+      'remote_plugin',
+      'hooks',
+      'shell_snapshot',
+      'shell_tool',
+      'unified_exec',
+      'multi_agent',
+      'browser_use',
+      'computer_use',
+      'image_generation',
+      'view_image',
+    ];
+    const setUp = () => {
+      const home = mkdtempSync(join(scratch, 'codex-home-'));
+      const system = mkdtempSync(join(scratch, 'codex-etc-'));
+      const codex = () => {
+        const known = agentProfiles(home, system).find(
+          one => one.id === 'codex'
+        );
+        if (!known) throw new Error('no Codex profile');
+        return known;
+      };
+      const own = join(home, '.coroid', 'connector', 'codex');
+      return { home, system, codex, own, file: join(own, 'config.toml') };
+    };
+    const readToml = (file: string) =>
+      parse(readFileSync(file, 'utf8')) as {
+        features?: Record<string, unknown>;
+        web_search?: unknown;
+        mcp_servers?: Record<string, unknown>;
+      };
+
+    it('C1, C3: a turn’s Codex runs in the connector’s home, and the person’s own Codex configuration plays no part', () => {
+      const { home, codex, own } = setUp();
+      // The person's own Codex: servers, and a form that refused Codex while the connector read it.
+      mkdirSync(join(home, '.codex'), { recursive: true });
+      writeFileSync(
+        join(home, '.codex', 'config.toml'),
+        '[mcp_servers.node_repl]\ncommand = "x"\n[profiles.work.mcp_servers.linear]\nurl = "y"'
+      );
+      expect(codex().refuses?.()).toBeNull();
+      const env = codex().ownToolsOff('coroid_0123456789ab').env ?? {};
+      expect(env.CODEX_HOME).toBe(own);
+      expect(
+        (JSON.parse(env.CODEX_CONFIG ?? '{}') as Record<string, unknown>)
+          .mcp_servers
+      ).toBeUndefined();
+
+      // Not even a configuration of the person's that cannot be read refuses Codex now.
+      rmSync(join(home, '.codex', 'config.toml'));
+      mkdirSync(join(home, '.codex', 'config.toml'));
+      expect(codex().refuses?.()).toBeNull();
+    });
+
+    it('C2: the connector’s Codex home is its own, and its configuration switches Codex’s own features off when Codex starts', () => {
+      const { system, codex, own, file } = setUp();
+      codex().ownToolsOff('coroid_0123456789ab');
+      if (process.platform !== 'win32') {
+        expect(statSync(own).mode & 0o777).toBe(0o700);
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+      }
+      const written = readToml(file);
+      for (const feature of features)
+        expect([feature, written.features?.[feature]]).toEqual([
+          feature,
+          false,
+        ]);
+      expect(written.web_search).toBe('disabled');
+      expect(written.mcp_servers).toBeUndefined();
+
+      // The same configuration is not written again: each write wakes every watcher of the file.
+      const before = statSync(file).ino;
+      codex().ownToolsOff('coroid_0123456789ab');
+      expect(statSync(file).ino).toBe(before);
+
+      // One someone changed is written again before the next turn.
+      writeFileSync(file, '[features]\nplugins = true\nhooks = true\n');
+      codex().ownToolsOff('coroid_0123456789ab');
+      expect(readToml(file).features).toMatchObject({
+        plugins: false,
+        hooks: false,
+      });
+
+      // The system's servers are switched off there too, so Codex does not start them with its process.
+      writeFileSync(
+        join(system, 'config.toml'),
+        '[mcp_servers.corp]\nurl = "x"\n[mcp_servers.corp-two]\ncommand = "y"'
+      );
+      codex().ownToolsOff('coroid_0123456789ab');
+      expect(readToml(file).mcp_servers).toEqual({
+        corp: { enabled: false },
+        'corp-two': { enabled: false },
+      });
+    });
+  });
+
   describe('Codex’s configuration as Codex reads it', () => {
     const home = mkdtempSync(join(scratch, 'codex-home-'));
     const system = mkdtempSync(join(scratch, 'codex-etc-'));
-    const user = join(home, '.codex', 'config.toml');
+    const user = join(system, 'config.toml');
     const codex = () => {
       const known = agentProfiles(home, system).find(one => one.id === 'codex');
       if (!known) throw new Error('no Codex profile');
@@ -874,18 +1001,22 @@ describe('what the connector finds out about an agent', () => {
       }
     });
 
-    it('A17: the system and managed configurations’ servers are switched off too, and one that cannot be read refuses Codex', () => {
-      write(join(system, 'config.toml'), '[mcp_servers.corp]\nurl = "x"');
+    it('A17: the system and managed configurations’ servers are switched off, and one that cannot be read refuses Codex', () => {
+      write(
+        join(system, 'config.toml'),
+        '[mcp_servers.corp]\nurl = "x"\n[mcp_servers.corp.env]\nA = "1"'
+      );
       write(
         join(system, 'managed_config.toml'),
         '[mcp_servers.managed]\ncommand = "y"'
       );
+      // C3: the person's own configuration is not Codex's in a turn any more.
       write(
-        user,
-        '[mcp_servers.linear]\nurl = "x"\n[mcp_servers.corp.env]\nA = "1"'
+        join(home, '.codex', 'config.toml'),
+        '[mcp_servers.linear]\nurl = "x"'
       );
       expect(codex().refuses?.()).toBeNull();
-      expect(switchedOff().sort()).toEqual(['corp', 'linear', 'managed']);
+      expect(switchedOff().sort()).toEqual(['corp', 'managed']);
 
       rmSync(join(system, 'managed_config.toml'));
       mkdirSync(join(system, 'managed_config.toml'));
@@ -905,18 +1036,6 @@ describe('what the connector finds out about an agent', () => {
       expect(switched.confirm?.()).toMatch(/changed while the turn started/);
       write(user, '[profiles.work.mcp_servers.linear]\nurl = "x"');
       expect(switched.confirm?.()).toMatch(/MCP servers/);
-    });
-
-    it('A19: a refusal names ~/.codex/config.toml, never the home directory', () => {
-      write(user, '[profiles.work.mcp_servers.linear]\nurl = "x"');
-      const refusal = codex().refuses?.() ?? '';
-      expect(refusal).toContain('~/.codex/config.toml');
-      expect(refusal).not.toContain(home);
-      rmSync(user);
-      mkdirSync(user);
-      expect(codex().refuses?.()).toBe(
-        "Codex's configuration (~/.codex/config.toml) could not be read, so CoRoid cannot tell which MCP servers Codex would start"
-      );
     });
   });
 

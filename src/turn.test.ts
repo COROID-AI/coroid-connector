@@ -89,6 +89,17 @@ import { failureReason, runTurn } from './turn.js';
  *     between the switch and the session (Codex reads its configuration in
  *     between), and the turn goes on: CoRoid's work is asked of an agent with
  *     a server the switch did not switch off.
+ *
+ * Connector 0.9.4, an agent that takes minutes to start (from 2026-12-19,
+ * Codex on a busy Mac waited up to 95 s to open a session, for the machine's
+ * file watcher, and every turn it did so in failed over to CoRoid's cloud),
+ * written before the code:
+ * U22 the turn gives up on a session after a minute; or, while the agent
+ *     starts, CoRoid hears nothing of the turn, and counts it lost once five
+ *     minutes pass (a start may take 120 s, 180 s to open the session and a
+ *     minute for each setting);
+ * U23 CoRoid ends the turn while the agent starts, and the agent is left
+ *     starting, or the turn ends otherwise than CoRoid said.
  */
 const STAND_IN = join(__dirname, 'test-utils', 'stand-in-agent.mjs');
 const scratch = mkdtempSync(join(tmpdir(), 'coroid-connector-turn-'));
@@ -166,6 +177,7 @@ async function run(
     turn?: Partial<ConnectorTurn>;
     profile?: Partial<AgentProfile>;
     directives?: ConnectorTurnDirective[];
+    startingReportEveryMs?: number;
   } = {}
 ) {
   const reports: ConnectorTurnEvent[][] = [];
@@ -175,6 +187,9 @@ async function run(
     turn: turn(options.turn),
     profile: profile(mode, options.profile),
     reportEveryMs: 50,
+    ...(options.startingReportEveryMs
+      ? { startingReportEveryMs: options.startingReportEveryMs }
+      : {}),
     started: pid => pids.push(pid),
     report: async events => {
       reports.push(events);
@@ -428,6 +443,56 @@ describe('the connector runs a turn', () => {
     });
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(alive(pids[0])).toBe(false);
+  });
+
+  it('U22: while the agent opens its session, CoRoid hears from the turn, and the turn goes on once it is open', async () => {
+    const opening = (delayMs: number) => ({
+      command: [
+        process.execPath,
+        STAND_IN,
+        '--mode',
+        'ready',
+        '--open-after',
+        String(delayMs),
+      ],
+    });
+    const { outcome, reports } = await run('ready', {
+      profile: opening(600),
+      startingReportEveryMs: 50,
+    });
+    expect(outcome).toBe('ended');
+    // Reports with nothing to tell, before the agent said anything: CoRoid's timer for a lost turn starts again at each.
+    const first = reports.findIndex(events => events.length > 0);
+    expect(first).toBeGreaterThanOrEqual(3);
+    expect(reports.slice(0, first).every(events => events.length === 0)).toBe(
+      true
+    );
+    expect(logged().some(entry => 'prompt' in entry)).toBe(true);
+  });
+
+  it('U23: CoRoid ends the turn while the agent starts: the turn ends as CoRoid says, and the agent is stopped', async () => {
+    const started = Date.now();
+    const { outcome, events, pids } = await run('ready', {
+      profile: {
+        command: [
+          process.execPath,
+          STAND_IN,
+          '--mode',
+          'ready',
+          '--open-after',
+          '20000',
+        ],
+      },
+      startingReportEveryMs: 50,
+      directives: [{ action: 'continue' }, { action: 'end', outcome: 'lost' }],
+    });
+    expect(outcome).toBe('lost');
+    expect(events).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(alive(pids[0])).toBe(false);
+    expect(existsSync(log) && logged().some(entry => 'prompt' in entry)).toBe(
+      false
+    );
   });
 
   it('U9: an agent that cannot start, or cannot reach CoRoid’s tools, fails the turn and not the connector', async () => {

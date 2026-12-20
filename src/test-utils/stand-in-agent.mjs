@@ -34,6 +34,9 @@
  *   --mode refuses-model     refuses to change the setting
  *   --mode ignores-model     answers a change and stays on its model
  *
+ * Its session takes time to open when it is started with:
+ *   --open-after 400         milliseconds before it answers session/new
+ *
  * With STAND_IN_RECORD set, it writes what it was started with and what the
  * new session asked for to that file; with STAND_IN_LOG, a line for each
  * thing that happened in a turn.
@@ -284,7 +287,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (mode === 'broken') return send({ id, error: { code: -32603, message: 'This client is no longer supported.\nSecond line.' } });
     session = { id: 'session-1', mcpServers: params.mcpServers, prompts: [] };
     const settings = configOptions();
-    return send({ id, result: { sessionId: session.id, ...(settings ? { configOptions: settings } : {}) } });
+    const opened = () => send({ id, result: { sessionId: session.id, ...(settings ? { configOptions: settings } : {}) } });
+    // --open-after <ms>: a session that takes that long to open (Codex waiting for a busy machine's file watcher).
+    if (flag('open-after')) return void setTimeout(opened, Number(flag('open-after')));
+    return opened();
   }
   if (method === 'session/set_config_option') {
     note({ configured: { configId: params.configId, value: params.value }, prompts: session.prompts.length });

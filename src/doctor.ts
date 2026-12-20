@@ -50,7 +50,8 @@ export function agentHint(
     if (profile.id === 'antigravity')
       return 'Sign in by running `agy` once in a terminal.';
     if (profile.id === 'cursor') return 'Sign in by running `agent login`.';
-    if (profile.id === 'codex') return 'Sign in by running `codex login`.';
+    if (profile.id === 'codex')
+      return 'Sign in for the connector by running `coroid-connector add codex`.';
     if (profile.id === 'claude') return 'Sign in by running `claude login`.';
     return `Sign in to ${profile.name} on this machine, then run check again.`;
   }

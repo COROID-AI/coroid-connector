@@ -29,6 +29,19 @@ const nonNegInt = (value: unknown): number | null =>
     : null;
 
 const CANCEL_GRACE_MS = 300;
+/**
+ * How long an agent may take to open its session. From 2026-12-19, Codex on a
+ * busy Mac waited up to 95 s to open one, for the machine's file watcher
+ * (fseventsd), and a turn that gave up after a minute went to CoRoid's cloud.
+ */
+const SESSION_OPENS_WITHIN_MS = 180_000;
+/**
+ * While an agent starts, the turn tells CoRoid it is there this often: CoRoid
+ * counts a turn it has not heard from in five minutes as lost, and a start
+ * may take longer (120 s to answer, 180 s to open the session, a minute for
+ * each setting).
+ */
+const STARTING_REPORT_EVERY_MS = 30_000;
 /** A timer may fire a moment before the wall clock reaches the deadline it was set for. */
 const DEADLINE_SLACK_MS = 50;
 // The orchestrator's JSON middleware accepts 100 KiB. Leave room for the report envelope and sequence.
@@ -53,6 +66,13 @@ function queueMessage(events: ConnectorTurnEvent[], text: string): void {
 }
 
 export type ConnectorRunResult = 'ended' | 'failed' | 'lost' | 'unconfirmed';
+
+/** CoRoid ended the turn while its agent was starting. */
+class EndedWhileStarting extends Error {
+  constructor(readonly directive: ConnectorTurnDirective) {
+    super('CoRoid ended the turn while its agent was starting');
+  }
+}
 
 function resultOf(directive: ConnectorTurnDirective): ConnectorRunResult {
   if (directive.action !== 'end' || !directive.outcome) return 'unconfirmed';
@@ -193,6 +213,8 @@ export async function runTurn(input: {
   /** Tells CoRoid what happened since the last report, and returns what CoRoid wants next. */
   report(events: ConnectorTurnEvent[]): Promise<ConnectorTurnDirective>;
   reportEveryMs?: number;
+  /** How often the turn tells CoRoid it is there while its agent starts. */
+  startingReportEveryMs?: number;
   started?: (pid: number) => void;
   signal?: AbortSignal;
   observer?: TurnObserver;
@@ -422,6 +444,30 @@ export async function runTurn(input: {
     return directive;
   };
 
+  /**
+   * One of the agent's answers while it starts: meanwhile CoRoid hears from
+   * the turn (a report with nothing to tell), and may end it.
+   */
+  const whileStarting = async <T>(request: Promise<T>): Promise<T> => {
+    const answered = request.then(value => ({ value }));
+    for (;;) {
+      const waiter = pauseWithCancel(
+        input.startingReportEveryMs ?? STARTING_REPORT_EVERY_MS,
+        input.signal
+      );
+      const answer = await Promise.race([answered, waiter.promise]);
+      waiter.cancel();
+      // A stopped connector stops the agent, whose request then fails.
+      if (answer === 'aborted') return request;
+      if (answer !== 'paused') return answer.value;
+      const directive = await tell();
+      if (directive.action === 'end') {
+        answered.catch(() => undefined);
+        throw new EndedWhileStarting(directive);
+      }
+    }
+  };
+
   let agent: ReturnType<typeof startSwitchedAgent> | undefined;
   try {
     observer?.onActivity?.('Starting agent…');
@@ -431,18 +477,20 @@ export async function runTurn(input: {
     });
     if (agent.pid !== null) input.started?.(agent.pid);
     observer?.onActivity?.('Initializing ACP…');
-    const hello = await agent.request(
-      'initialize',
-      {
-        protocolVersion: 1,
-        clientCapabilities: {
-          fs: { readTextFile: false, writeTextFile: false },
-          terminal: false,
-          // So an agent reports its compaction as one, not as a tool call the turn would show as blocked.
-          session: { compaction: {} },
+    const hello = await whileStarting(
+      agent.request(
+        'initialize',
+        {
+          protocolVersion: 1,
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+            // So an agent reports its compaction as one, not as a tool call the turn would show as blocked.
+            session: { compaction: {} },
+          },
         },
-      },
-      Math.min(left(), 120_000)
+        Math.min(left(), 120_000)
+      )
     );
     const capabilities = isRecord(hello.agentCapabilities)
       ? hello.agentCapabilities
@@ -453,31 +501,33 @@ export async function runTurn(input: {
       isRecord(capabilities.sessionCapabilities.systemPrompt);
 
     observer?.onActivity?.('Opening session…');
-    const session = await agent.request(
-      'session/new',
-      {
-        cwd: agent.directory,
-        mcpServers: [
-          {
-            type: 'http',
-            name: server,
-            url: turn.tools.url,
-            headers: [
-              { name: 'Authorization', value: `Bearer ${turn.tools.token}` },
-            ],
-          },
-        ],
-        ...(takesSystemPrompt
-          ? {
-              systemPrompt: {
-                mode: 'append',
-                content: [{ type: 'text', text: turn.rolePrompt }],
-              },
-            }
-          : {}),
-        ...(switched.sessionMeta ? { _meta: switched.sessionMeta } : {}),
-      },
-      Math.min(left(), 60_000)
+    const session = await whileStarting(
+      agent.request(
+        'session/new',
+        {
+          cwd: agent.directory,
+          mcpServers: [
+            {
+              type: 'http',
+              name: server,
+              url: turn.tools.url,
+              headers: [
+                { name: 'Authorization', value: `Bearer ${turn.tools.token}` },
+              ],
+            },
+          ],
+          ...(takesSystemPrompt
+            ? {
+                systemPrompt: {
+                  mode: 'append',
+                  content: [{ type: 'text', text: turn.rolePrompt }],
+                },
+              }
+            : {}),
+          ...(switched.sessionMeta ? { _meta: switched.sessionMeta } : {}),
+        },
+        Math.min(left(), SESSION_OPENS_WITHIN_MS)
+      )
     );
     sessionId = text(session.sessionId);
     if (!sessionId) throw new AcpFailure(`${profile.name} opened no session`);
@@ -485,21 +535,25 @@ export async function runTurn(input: {
     const unconfirmed = switched.confirm?.() ?? null;
     if (unconfirmed) throw new AcpFailure(unconfirmed);
     if (profile.mode)
-      await agent.request(
-        'session/set_mode',
-        { sessionId, modeId: profile.mode },
-        Math.min(left(), 60_000)
+      await whileStarting(
+        agent.request(
+          'session/set_mode',
+          { sessionId, modeId: profile.mode },
+          Math.min(left(), 60_000)
+        )
       );
     if (turn.model) {
       observer?.onActivity?.(`Setting model ${turn.model}…`);
-      await putOnModel({
-        agent,
-        agentName: profile.name,
-        session,
-        sessionId,
-        model: turn.model,
-        timeoutMs: Math.min(left(), 60_000),
-      });
+      await whileStarting(
+        putOnModel({
+          agent,
+          agentName: profile.name,
+          session,
+          sessionId,
+          model: turn.model,
+          timeoutMs: Math.min(left(), 60_000),
+        })
+      );
     }
 
     let next = takesSystemPrompt
@@ -561,6 +615,7 @@ export async function runTurn(input: {
       next = directive.text;
     }
   } catch (error) {
+    if (error instanceof EndedWhileStarting) return resultOf(error.directive);
     if (!(error instanceof AcpFailure)) throw error;
     const reason = failureReason(error, Date.now(), deadline, turn.tools.token);
     const directive = await settleReport({ type: 'failed', reason });

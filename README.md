@@ -99,6 +99,7 @@ Then add the agents you use, and start it:
 
 ```sh
 coroid-connector add codex      # or: add claude. OpenCode, Cursor, and Antigravity (agy) need no adding.
+                                # Codex then signs in for the connector (--no-browser: a device code)
 coroid-connector                # signs in once, in your browser, then opens the live terminal UI
 coroid-connector doctor         # checks runtime, API reachability, auth, and all coding tools
 ```
@@ -119,8 +120,15 @@ Nothing is downloaded when the connector runs.
 
 After upgrading from a version before 0.7.2, run `coroid-connector add codex`
 or `coroid-connector add claude` for each agent you use, then restart the
-connector. This release uses Codex ACP 2.12.1 and Claude ACP 0.113.0.
+connector. This release uses Codex ACP 2.14.1 and Claude ACP 0.113.0.
 The Claude adapter requires Node 22 or newer.
+
+Codex runs CoRoid's turns in a home of the connector's own,
+`~/.coroid/connector/codex`, never in your `~/.codex`: none of your plugins,
+apps, hooks, MCP servers or settings reach a turn, and your own Codex is left
+as it is. `coroid-connector add codex` signs Codex in there once, in your
+browser (with `--no-browser`, by a device code). After upgrading from a
+version before 0.9.4, run it once, then restart the connector.
 
 ### Your organization's own CoRoid
 
@@ -200,8 +208,8 @@ It does not:
 - read or send your files, run a command of its own, or let the agent use its
   shell, editor, web search, MCP servers or connectors. The only files it reads
   that are not its own are Cursor's settings (`~/.cursor/cli-config.json`), for
-  the two values that decide whether it may use Cursor, and Codex's
-  configuration (`~/.codex/config.toml`, `/etc/codex/config.toml` and
+  the two values that decide whether it may use Cursor, and Codex's system
+  configuration (`/etc/codex/config.toml` and
   `/etc/codex/managed_config.toml`), for the names of the MCP servers it
   switches off; nothing of them is sent;
 - open a port others can reach, or take instructions from anyone but CoRoid
@@ -210,13 +218,13 @@ It does not:
 
 ### Each agent's own tools, switched off
 
-| Agent       | How                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Codex       | `CODEX_CONFIG`: the shell, unified exec, apps, plugins, multi-agent, image, browser and computer-use features off, web search disabled, and every MCP server Codex's configuration names (`~/.codex/config.toml`, `/etc/codex/config.toml`, `/etc/codex/managed_config.toml`) disabled, checked again once the session is open; session mode `read-only`. Not used while one of those files is not TOML, names servers anywhere but in its top-level `mcp_servers` table, or cannot be read |
-| Claude Code | Session options: no tools of its own, no MCP configuration but the turn's, none of your settings, no session transcript; mode `default`                                                                                                                                                                                                                                                                                                                                                     |
-| OpenCode    | An `opencode.jsonc` in the turn's directory that denies every action except the tools of the turn's MCP server                                                                                                                                                                                                                                                                                                                                                                              |
-| Cursor      | A `.cursor/cli.json` in the turn's directory that denies its shell, reads, writes and web fetches on every path and allows the tools of the turn's MCP server; its web fetch, web search and browser ask first and are refused. Used only while Cursor's own settings ask first (its approval mode is `allowlist` and web searches are not accepted automatically); the connector reads those two settings, on the machine only                                                             |
-| Antigravity | Starts `agy acp` with `--include-default-customizations=false` and a temporary isolated `--cli_dir_name` holding a strict `settings.json` (`toolPermission: "strict"`, `allowNonWorkspaceAccess: false`, `permissions.deny` blocking `read_file(*)`, `write_file(*)`, `command(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`), session mode `default`; the temporary CLI settings directory is removed when the turn ends                                                         |
+| Agent       | How                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Codex       | Its own home, `~/.coroid/connector/codex` (`CODEX_HOME`), whose `config.toml` the connector writes: apps, plugins, remote plugins, hooks, shell snapshots, the shell, multi-agent, image, browser, computer-use, memories and tool suggestions off when Codex starts (Codex 0.177 keeps unified exec on whatever its configuration says), web search disabled. `CODEX_CONFIG`: the same features off for the session. Every MCP server of Codex's system configuration (`/etc/codex/config.toml`, `/etc/codex/managed_config.toml`) disabled in both, checked again once the session is open; session mode `read-only`. Not used while one of those files is not TOML, names servers anywhere but in its top-level `mcp_servers` table, or cannot be read |
+| Claude Code | Session options: no tools of its own, no MCP configuration but the turn's, none of your settings, no session transcript; mode `default`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| OpenCode    | An `opencode.jsonc` in the turn's directory that denies every action except the tools of the turn's MCP server                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Cursor      | A `.cursor/cli.json` in the turn's directory that denies its shell, reads, writes and web fetches on every path and allows the tools of the turn's MCP server; its web fetch, web search and browser ask first and are refused. Used only while Cursor's own settings ask first (its approval mode is `allowlist` and web searches are not accepted automatically); the connector reads those two settings, on the machine only                                                                                                                                                                                                                                                                                                                           |
+| Antigravity | Starts `agy acp` with `--include-default-customizations=false` and a temporary isolated `--cli_dir_name` holding a strict `settings.json` (`toolPermission: "strict"`, `allowNonWorkspaceAccess: false`, `permissions.deny` blocking `read_file(*)`, `write_file(*)`, `command(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`), session mode `default`; the temporary CLI settings directory is removed when the turn ends                                                                                                                                                                                                                                                                                                                       |
 
 A switch belongs to the versions it was tried on: the connector uses only the
 adapter versions its lockfiles pin, and an agent on another version is shown
@@ -227,18 +235,19 @@ and not used.
 The connector removes each turn's directory. What an agent keeps in its own
 storage depends on the agent:
 
-| Agent       | What it keeps of a turn                                           |
-| ----------- | ----------------------------------------------------------------- |
-| Claude Code | No transcript                                                     |
-| Codex       | A transcript in `~/.codex/sessions`, including the files it read  |
-| OpenCode    | Its session in its own database under `~/.local/share/opencode`   |
-| Cursor      | Its session in its own database under `~/.cursor/acp-sessions`    |
-| Antigravity | Its session in its own database under `~/.gemini/antigravity-cli` |
+| Agent       | What it keeps of a turn                                                           |
+| ----------- | --------------------------------------------------------------------------------- |
+| Claude Code | No transcript                                                                     |
+| Codex       | A transcript in `~/.coroid/connector/codex/sessions`, including the files it read |
+| OpenCode    | Its session in its own database under `~/.local/share/opencode`                   |
+| Cursor      | Its session in its own database under `~/.cursor/acp-sessions`                    |
+| Antigravity | Its session in its own database under `~/.gemini/antigravity-cli`                 |
 
 The connector's own state is in `~/.coroid/connector` (readable only by you):
 the sign-in (its tokens in the credential store, where there is one), the
-CoRoid address it was last started with (`server.json`), and the added
-adapters.
+CoRoid address it was last started with (`server.json`), the added
+adapters, and Codex's own home (`codex`: its sign-in for the connector, its
+configuration and its transcripts).
 
 ## Security
 

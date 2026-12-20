@@ -41,6 +41,15 @@ import { probeAgent } from './probe.js';
  * I8 the person's own npm settings (legacy or strict peer dependencies)
  *    change what is installed, so the release's lockfile is refused or
  *    installed differently than tested.
+ *
+ * Connector 0.9.4, Codex signed in for the connector in a home of its own
+ * (`~/.coroid/connector/codex`), written before the code:
+ * C4 `add codex` leaves the connector's Codex without a sign-in, so every
+ *    turn falls back to CoRoid's cloud; or it signs in the person's own
+ *    Codex instead; or it hands the sign-in the person's shell secrets; or
+ *    it signs in again a Codex that is signed in; or it says Codex is signed
+ *    in when the sign-in failed; or a machine without a browser has no way
+ *    to sign in.
  */
 // The real path: on macOS the temporary directory is a link, and a process reports where it really runs.
 const scratch = realpathSync(
@@ -56,38 +65,73 @@ const home = () => {
   return dir;
 };
 
+/**
+ * A stand-in for the Codex adapter's own Codex (`cli login …`): records each
+ * call with the home it was given and whether the person's shell secret
+ * reached it; `login status` answers whether that home holds a sign-in, and
+ * `login` makes one unless `refuse-sign-in` is in the test's directory.
+ */
+const fakeCodexAdapter = (log: string, dir: string): string => `
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const args = process.argv.slice(2);
+const home = process.env.CODEX_HOME ?? null;
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, home, secret: process.env.COROID_TEST_SHELL_SECRET ?? null }) + '\\n');
+const signedIn = home !== null && existsSync(join(home, 'signed-in'));
+if (args[0] === 'cli' && args[1] === 'login' && args[2] === 'status') process.exit(signedIn ? 0 : 1);
+if (args[0] === 'cli' && args[1] === 'login') {
+  if (existsSync(${JSON.stringify(join(dir, 'refuse-sign-in'))})) process.exit(1);
+  writeFileSync(join(home, 'signed-in'), 'yes');
+  process.exit(0);
+}
+process.exit(2);
+`;
+
 /** A stand-in for npm: records how it was called, and installs the adapter's entry point unless told to fail. */
 function fakeNpm(
   dir: string,
-  options: { fail?: boolean } = {}
-): { command: string[]; calls: () => Array<{ args: string[]; cwd: string }> } {
+  options: { fail?: boolean; codex?: boolean } = {}
+): {
+  command: string[];
+  calls: () => Array<{ args: string[]; cwd: string }>;
+  codexCalls: () => Array<{
+    args: string[];
+    home: string | null;
+    secret: string | null;
+  }>;
+} {
   const log = join(dir, 'npm-calls.jsonl');
+  const codexLog = join(dir, 'codex-calls.jsonl');
   const script = join(dir, 'fake-npm.mjs');
+  const codexEntry = options.codex ? fakeCodexAdapter(codexLog, dir) : null;
   writeFileSync(
     script,
     `import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }) + '\\n');
 if (${options.fail ? 'true' : 'false'}) process.exit(1);
+const codexEntry = ${JSON.stringify(codexEntry)};
 const manifest = JSON.parse(readFileSync('package.json', 'utf8'));
 for (const name of Object.keys(manifest.dependencies)) {
   const own = JSON.parse(readFileSync('package-lock.json', 'utf8')).packages['node_modules/' + name];
   const bin = join('node_modules', name, 'dist', 'index.js');
   mkdirSync(dirname(bin), { recursive: true });
-  writeFileSync(bin, '// ' + own.version + '\\n');
+  writeFileSync(bin, codexEntry && name.includes('codex') ? codexEntry : '// ' + own.version + '\\n');
   writeFileSync(join('node_modules', name, 'package.json'), JSON.stringify({ name, version: own.version, bin: { x: 'dist/index.js' } }));
 }
 `
   );
+  const lines = (file: string) =>
+    existsSync(file)
+      ? readFileSync(file, 'utf8')
+          .split('\n')
+          .filter(Boolean)
+          .map(line => JSON.parse(line))
+      : [];
   return {
     command: [process.execPath, script],
-    calls: () =>
-      existsSync(log)
-        ? readFileSync(log, 'utf8')
-            .split('\n')
-            .filter(Boolean)
-            .map(line => JSON.parse(line))
-        : [],
+    calls: () => lines(log),
+    codexCalls: () => lines(codexLog),
   };
 }
 
@@ -216,6 +260,74 @@ describe('adding an agent', () => {
       JSON.stringify({ ...ADAPTERS.codex.lockfile, lockfileVersion: 2 })
     );
     expect(installedAdapter(dir, 'codex')).toBeNull();
+  });
+});
+
+describe('Codex, signed in for the connector', () => {
+  const secret = process.env.COROID_TEST_SHELL_SECRET;
+  beforeEach(() => {
+    process.env.COROID_TEST_SHELL_SECRET = 'a value of the person’s shell';
+  });
+  afterEach(() => {
+    if (secret === undefined) delete process.env.COROID_TEST_SHELL_SECRET;
+    else process.env.COROID_TEST_SHELL_SECRET = secret;
+  });
+
+  it('C4: adding Codex signs it in once, in the connector’s own home, without the person’s shell secrets', async () => {
+    const dir = home();
+    const npm = fakeNpm(dir, { codex: true });
+    const said: string[] = [];
+    const add = (deviceCode = false) =>
+      addAgent('codex', {
+        home: dir,
+        npm: npm.command,
+        deviceCode,
+        say: line => said.push(line),
+      });
+    const own = join(dir, '.coroid', 'connector', 'codex');
+
+    expect(await add()).toBe(true);
+    expect(npm.codexCalls()).toEqual([
+      { args: ['cli', 'login', 'status'], home: own, secret: null },
+      { args: ['cli', 'login'], home: own, secret: null },
+      { args: ['cli', 'login', 'status'], home: own, secret: null },
+    ]);
+    expect(existsSync(join(dir, '.codex'))).toBe(false);
+    if (process.platform !== 'win32')
+      expect(statSync(own).mode & 0o777).toBe(0o700);
+    expect(said.join('\n')).toMatch(/Codex is signed in for the connector/);
+
+    // Signed in already: Codex is asked, and nothing signs in again.
+    expect(await add()).toBe(true);
+    expect(npm.codexCalls()).toHaveLength(4);
+    expect(npm.codexCalls().at(-1)?.args).toEqual(['cli', 'login', 'status']);
+  });
+
+  it('C4: without a browser it signs in with a device code, and a sign-in that failed fails the add', async () => {
+    const dir = home();
+    const npm = fakeNpm(dir, { codex: true });
+    writeFileSync(join(dir, 'refuse-sign-in'), '');
+    const said: string[] = [];
+    expect(
+      await addAgent('codex', {
+        home: dir,
+        npm: npm.command,
+        deviceCode: true,
+        say: line => said.push(line),
+      })
+    ).toBe(false);
+    // Whether it is signed in is Codex's to say, after the sign-in too.
+    expect(npm.codexCalls().map(call => call.args)).toEqual([
+      ['cli', 'login', 'status'],
+      ['cli', 'login', '--device-auth'],
+      ['cli', 'login', 'status'],
+    ]);
+    // The adapter stays added: only the sign-in is to be done again.
+    expect(installedAdapter(dir, 'codex')).toBeTruthy();
+    expect(said.join('\n')).toMatch(
+      /Codex is not signed in for the connector.*coroid-connector add codex/s
+    );
+    expect(said.join('\n')).not.toMatch(/Codex is signed in/);
   });
 });
 

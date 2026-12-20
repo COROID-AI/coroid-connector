@@ -8,6 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { signInCodex } from './codex-home.js';
 import { holdLock } from './lock.js';
 import claudeLockfile from './adapters/claude/package-lock.json';
 import claudeManifest from './adapters/claude/package.json';
@@ -100,12 +101,36 @@ export function installedAdapter(
 }
 
 /**
+ * Adds an agent: installs its adapter (`installAdapter`), and signs Codex in
+ * for the connector, in a home of its own (`codex-home.ts`): with a device
+ * code when `deviceCode` is set (`--no-browser`). True once the agent is
+ * ready to sign in to or, for Codex, signed in.
+ */
+export async function addAgent(
+  agent: AddableAgent,
+  options: {
+    home: string;
+    npm?: string[];
+    deviceCode?: boolean;
+    say(line: string): void;
+  }
+): Promise<boolean> {
+  if (!(await installAdapter(agent, options))) return false;
+  const entry = installedAdapter(options.home, agent);
+  if (agent !== 'codex' || !entry) return true;
+  return signInCodex(entry, options.home, {
+    deviceCode: options.deviceCode ?? false,
+    say: options.say,
+  });
+}
+
+/**
  * Installs an agent's adapter: this release's manifest and lockfile, written
  * to the agent's directory and installed with `npm ci --ignore-scripts`
  * (exactly what the lockfile names, checked against its hashes, no install
  * scripts). Marked as added only when that succeeded.
  */
-export async function addAgent(
+async function installAdapter(
   agent: AddableAgent,
   options: { home: string; npm?: string[]; say(line: string): void }
 ): Promise<boolean> {
@@ -182,7 +207,9 @@ export async function addAgent(
       return false;
     }
     options.say(
-      `${name} is added. Sign in to it as you would to use it yourself, then start the connector.`
+      agent === 'codex'
+        ? `${name} is added.`
+        : `${name} is added. Sign in to it as you would to use it yourself, then start the connector.`
     );
     return true;
   } finally {

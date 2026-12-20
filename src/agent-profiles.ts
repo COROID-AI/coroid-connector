@@ -8,6 +8,7 @@ import {
   installedAdapter,
   isAddableAgent,
 } from './agent-install.js';
+import { prepareCodexHome } from './codex-home.js';
 import {
   CODEX_SYSTEM_DIR,
   codexOwnServers,
@@ -116,19 +117,22 @@ function antigravitySwitch(home: string): AgentSwitch {
 }
 
 /**
- * Codex's switch: its own features off, and every MCP server of its
- * configuration (`codexOwnServers`). Read when a turn starts, and again once
- * Codex has opened the session; a configuration whose servers cannot be told,
- * or that names other servers by then, gets no work.
+ * Codex's switch: a home of the connector's own (`codex-home.ts`), whose
+ * configuration turns its own features off when Codex starts; the same
+ * features off for the session; and every MCP server of its system
+ * configuration (`codexOwnServers`) off in both. Read when a turn starts, and
+ * again once Codex has opened the session; a configuration whose servers
+ * cannot be told, or that names other servers by then, gets no work.
  */
 function codexSwitch(home: string, system: string): AgentSwitch {
-  const own = codexOwnServers(home, system);
+  const own = codexOwnServers(system);
   if ('refusal' in own) throw new Error(own.refusal);
   const servers = Object.fromEntries(
     own.servers.map(name => [name, { enabled: false }])
   );
   return {
     env: {
+      CODEX_HOME: prepareCodexHome(home, own.servers),
       CODEX_PATH: undefined,
       CODEX_CONFIG: JSON.stringify({
         features: {
@@ -147,7 +151,7 @@ function codexSwitch(home: string, system: string): AgentSwitch {
       }),
     },
     confirm: () => {
-      const now = codexOwnServers(home, system);
+      const now = codexOwnServers(system);
       if ('refusal' in now) return now.refusal;
       const same =
         now.servers.length === own.servers.length &&
@@ -168,7 +172,7 @@ export const AGENT_PROFILES: AgentProfile[] = [
     ownToolsOff: () => codexSwitch(homedir(), CODEX_SYSTEM_DIR),
     mode: 'read-only',
     switchedOffBy:
-      'CODEX_CONFIG: features shell_tool, unified_exec, apps, plugins, multi_agent, view_image, image_generation, browser_use, computer_use off, web_search disabled, and every MCP server of Codex’s configuration (/etc/codex, ~/.codex/config.toml) disabled; session mode read-only',
+      'CODEX_HOME: the connector’s own (~/.coroid/connector/codex), whose config.toml turns off, when Codex starts, its features apps, plugins, remote_plugin, plugin_sharing, hooks, shell_snapshot, shell_tool, unified_exec, multi_agent, view_image, image_generation, browser_use, browser_use_external, in_app_browser, computer_use, memories, skill_mcp_dependency_install and tool_suggest, and web_search; CODEX_CONFIG: features shell_tool, unified_exec, apps, plugins, multi_agent, view_image, image_generation, browser_use, computer_use off and web_search disabled for the session; every MCP server of Codex’s system configuration (/etc/codex) disabled in both; session mode read-only',
     tried: version => version === CODEX_ADAPTER,
   },
   {
@@ -335,7 +339,7 @@ export function agentProfiles(
       return {
         ...profile,
         command,
-        refuses: () => codexSettingsRefusal(home, codexSystem),
+        refuses: () => codexSettingsRefusal(codexSystem),
         ownToolsOff: () => codexSwitch(home, codexSystem),
       };
     }
